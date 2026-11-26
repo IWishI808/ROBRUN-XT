@@ -308,8 +308,11 @@ static u64 find_system_eprocess(engine_ctx* ctx, engine_ops* ops) {
             sizes[i] = g_prm->ram_ranges[i].size;
         }
     } else {
+        /* fallback: low RAM only, below the typical first PCIe MMIO hole */
+        uint64_t top = g_ram_upper;
+        if (top > 0xA0000000ull) top = 0xA0000000ull;
         bases[0] = 0x100000;
-        sizes[0] = (g_ram_upper > 0x100000) ? (g_ram_upper - 0x100000) : 0;
+        sizes[0] = (top > 0x100000) ? (top - 0x100000) : 0;
         n = 1;
     }
 

@@ -22,39 +22,51 @@
 int robrun_read_ram_ranges(uint64_t* bases, uint64_t* sizes, int max_count) {
     HKEY key;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, RESMAP_KEY, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        printf("[rammap] cannot open physical memory resource key\n");
+        printf("[rammap] cannot open physical memory resource key (err=%lu)\n",
+               GetLastError());
         return -1;
     }
-    /* largest subkey value (.Translated) */
-    wchar_t subname[128];
-    DWORD sublen = 128;
-    FILETIME ft;
-    if (RegEnumKeyExW(key, 0, subname, &sublen, NULL, NULL, NULL, &ft) != ERROR_SUCCESS) {
-        RegCloseKey(key);
-        printf("[rammap] no resource subkey\n");
-        return -1;
+
+    /* Try the value directly on the key first, then the first subkey. */
+    HKEY sub = NULL;
+    DWORD idx = 0;
+    while (!sub) {
+        wchar_t subname[128];
+        DWORD sublen = 128;
+        FILETIME ft;
+        if (RegEnumKeyExW(key, idx, subname, &sublen, NULL, NULL, NULL, &ft)
+            != ERROR_SUCCESS)
+            break;
+        if (RegOpenKeyExW(key, subname, 0, KEY_READ, &sub) != ERROR_SUCCESS)
+            sub = NULL;
+        idx++;
     }
-    HKEY sub;
-    if (RegOpenKeyExW(key, subname, 0, KEY_READ, &sub) != ERROR_SUCCESS) {
-        RegCloseKey(key);
-        return -1;
-    }
+
     DWORD type = 0, size = 0;
-    if (RegQueryValueExW(sub, L".Translated", NULL, &type, NULL, &size) != ERROR_SUCCESS
-        || type != REG_BINARY || size < 16) {
-        RegCloseKey(sub);
+    LSTATUS qs = RegQueryValueExW(key, L".Translated", NULL, &type, NULL, &size);
+    HKEY src = key;
+    if (qs != ERROR_SUCCESS || type != REG_BINARY || size < 16) {
+        qs = ERROR_FILE_NOT_FOUND;
+        size = 0;
+        if (sub)
+            qs = RegQueryValueExW(sub, L".Translated", NULL, &type, NULL, &size);
+        if (qs == ERROR_SUCCESS) src = sub;
+    }
+    if (qs != ERROR_SUCCESS || type != REG_BINARY || size < 16) {
+        if (sub) RegCloseKey(sub);
         RegCloseKey(key);
-        printf("[rammap] no .Translated value\n");
+        printf("[rammap] no .Translated value (err=%lu, sub=%d)\n",
+               (unsigned long)qs, sub != NULL);
         return -1;
     }
     BYTE* data = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
-    if (!data || RegQueryValueExW(sub, L".Translated", NULL, &type, data, &size) != ERROR_SUCCESS) {
+    if (!data || RegQueryValueExW(src, L".Translated", NULL, &type, data, &size) != ERROR_SUCCESS) {
         if (data) HeapFree(GetProcessHeap(), 0, data);
-        RegCloseKey(sub);
+        if (sub) RegCloseKey(sub);
         RegCloseKey(key);
         return -1;
     }
-    RegCloseKey(sub);
+    if (sub) RegCloseKey(sub);
     RegCloseKey(key);
 
     int found = 0;
