@@ -17,7 +17,7 @@ link /nologo /NODEFAULTLIB /ENTRY:PayloadEntry /SUBSYSTEM:NATIVE /BASE:0x1800000
 if errorlevel 1 (echo PAYLOAD_LINK_FAIL & exit /b 1)
 
 echo === loader ===
-cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\rammap.c src\loader\asio2_blob.c src\common\sha256.c /link /SUBSYSTEM:CONSOLE /OUT:out\loader.exe advapi32.lib
+cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\rammap.c src\loader\ntkrnldata.c src\loader\asio2_blob.c src\common\sha256.c /link /SUBSYSTEM:CONSOLE /OUT:out\loader.exe advapi32.lib psapi.lib
 if errorlevel 1 (echo LOADER_BUILD_FAIL & exit /b 1)
 
 del /q *.obj 2>nul

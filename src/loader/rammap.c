@@ -45,14 +45,18 @@ int robrun_read_ram_ranges(uint64_t* bases, uint64_t* sizes, int max_count) {
     DWORD type = 0, size = 0;
     LSTATUS qs = RegQueryValueExW(key, L".Translated", NULL, &type, NULL, &size);
     HKEY src = key;
-    if (qs != ERROR_SUCCESS || type != REG_BINARY || size < 16) {
+    /* The resource map is stored as REG_FULL_RESOURCE_DESCRIPTOR (9) or
+       REG_RESOURCE_LIST (8) — both carry the same CM_RESOURCE_LIST layout. */
+    if (qs != ERROR_SUCCESS ||
+        (type != REG_BINARY && type != 9 && type != 8) || size < 16) {
         qs = ERROR_FILE_NOT_FOUND;
         size = 0;
         if (sub)
             qs = RegQueryValueExW(sub, L".Translated", NULL, &type, NULL, &size);
         if (qs == ERROR_SUCCESS) src = sub;
     }
-    if (qs != ERROR_SUCCESS || type != REG_BINARY || size < 16) {
+    if (qs != ERROR_SUCCESS ||
+        (type != REG_BINARY && type != 9 && type != 8) || size < 16) {
         if (sub) RegCloseKey(sub);
         RegCloseKey(key);
         printf("[rammap] no .Translated value (err=%lu, sub=%d)\n",

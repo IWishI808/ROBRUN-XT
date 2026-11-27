@@ -25,6 +25,7 @@
 #include "service_util.h"
 #include "mpnotify_patch.h"
 #include "rammap.h"
+#include "ntkrnldata.h"
 #include "../common/params.h"
 
 typedef LONG NTSTATUS;
@@ -293,6 +294,15 @@ int wmain(int argc, wchar_t** argv) {
             printf("[rammap] using %d firmware RAM ranges, top=0x%llX\n",
                    n, (unsigned long long)prm.ram_upper);
         }
+    }
+    {
+        robrun_ntdata nt;
+        if (robrun_resolve_ntdata(&nt) != 0) {
+            printf("ROBRUN_NTDATA_FAIL=1\n");
+            return 1;
+        }
+        prm.nt_base = nt.kernel_base;
+        prm.psi_rva = nt.psi_rva;
     }
     {
         fn_NtQueryInformationProcess NtQueryInformationProcess =

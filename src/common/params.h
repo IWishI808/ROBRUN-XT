@@ -41,6 +41,9 @@ typedef struct robrun_params {
     uint64_t write_tick;         /* 8-byte pattern written by the demo */
     uint64_t ram_upper;          /* physical memory upper bound (bytes) */
     uint64_t host_peb;           /* host PEB address (from ProcessBasicInformation) */
+    uint64_t nt_base;            /* running ntoskrnl base (EnumDeviceDrivers) */
+    uint32_t psi_rva;            /* RVA of PsInitialSystemProcess */
+    uint32_t reserved4;
     uint32_t ram_range_count;    /* valid physical RAM ranges (from firmware map) */
     uint32_t reserved3;
     struct { uint64_t base; uint64_t size; } ram_ranges[64];
