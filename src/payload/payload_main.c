@@ -57,6 +57,14 @@ static fn_NtDeviceIoControlFile p_NtDeviceIoControlFile;
 static fn_NtClose               p_NtClose;
 
 static u64 g_device;         /* \\.\Asusgio2 handle */
+engine_ctx g_ctx;
+engine_ops g_ops;
+engine_cache g_cache;
+u64 g_tgt_cr3;
+u64 g_marker_va;
+u32 g_marker_size;
+u64 g_write_tick;
+robrun_params* g_params;
 static u64 g_mutex;          /* Local\IgniteRobRunPhysicalMap */
 static u32 g_ioctl_pairs;    /* driver map/unmap pairs used */
 static volatile robrun_params* g_prm;  /* live breadcrumb target */
@@ -214,8 +222,11 @@ static int w32_map(void* user, u64 bytes, u64 phys,
     u64 t1 = __rdtsc();
     if (g_prm)
         g_prm->out_pattern[36] = (u8)((t1 - t0) / 2500000ull);  /* map ms debug */
-    if (st < 0 || req[2] == 0 || req[3] == 0)
+    if (st < 0 || req[2] == 0 || req[3] == 0) {
+        if (g_prm)
+            g_prm->out_target_base = (u64)(u32)st;  /* last map failure status */
         return ENGINE_ERR_MAP;
+    }
     *out_handle = req[2];
     *out_view   = req[3];
     *out_object = req[4];
@@ -298,12 +309,22 @@ static u64 find_kernel_cr3(engine_ctx* ctx, engine_ops* ops, u64 nt_base) {
             sizes[i] = g_prm->ram_ranges[i].size;
         }
     } else {
-        /* fallback: full installed RAM (registry map empty on some builds) */
+        /* fallback: classic desktop layout — scan below the 32-bit PCI
+           MMIO window and above 4 GiB, skipping the hole entirely
+           (crossing it through \Device\PhysicalMemory hangs the box) */
         uint64_t top = g_ram_upper;
         bases[0] = 0x100000;
-        sizes[0] = (top > 0x100000) ? (top - 0x100000) : 0;
+        uint64_t low_top = top < 0xA0000000ull ? top : 0xA0000000ull;
+        sizes[0] = (low_top > 0x100000) ? (low_top - 0x100000) : 0;
         n = 1;
+        if (top > 0x100000000ull) {
+            bases[n] = 0x100000000ull;
+            sizes[n] = top - 0x100000000ull;
+            n++;
+        }
     }
+    u32 candidates = 0;
+    u64 first_page = 0, first_entry = 0, first_walk = 0;
     for (int r = 0; r < n; r++) {
         u64 range_end = bases[r] + sizes[r];
         for (u64 pa = bases[r]; pa + 0x1000 <= range_end; ) {
@@ -315,12 +336,34 @@ static u64 find_kernel_cr3(engine_ctx* ctx, engine_ops* ops, u64 nt_base) {
             }
             for (u64 off = 0; off + 0x1000 <= cur; off += 0x1000) {
                 const u8* page = span + off;
-                u64 entry;
-                mem_copy(&entry, page + 8 * 0x1ED, 8);
-                if ((entry & ROBRUN_PAGE_MASK) != (pa + off) || (entry & 1) == 0)
+                u64 entry = 0;
+                int is_pml4 = 0;
+                for (unsigned k = 0; k < 512; k++) {
+                    u64 e;
+                    mem_copy(&e, page + 8 * k, 8);
+                    if ((e & ROBRUN_PAGE_MASK) == (pa + off) && (e & 1)) {
+                        entry = e;
+                        is_pml4 = 1;
+                        break;
+                    }
+                }
+                if (!is_pml4)
                     continue;
                 if (!pml4_selfmap_ok(ctx, ops, pa + off))
                     continue;
+                candidates++;
+                if (candidates == 1) {
+                    first_page = pa + off;
+                    first_entry = entry;
+                    u64 pa2 = 0;
+                    if (engine_walk(ctx, ops, pa + off, nt_base, &pa2) == ENGINE_OK)
+                        first_walk = pa2;
+                    if (g_prm) {
+                        mem_copy((void*)g_prm->out_pattern, &first_page, 8);
+                        mem_copy((u8*)g_prm->out_pattern + 8, &first_entry, 8);
+                        mem_copy((u8*)g_prm->out_pattern + 16, &first_walk, 8);
+                    }
+                }
                 /* must translate the kernel base and see an MZ image */
                 u64 pa2 = 0;
                 if (engine_walk(ctx, ops, pa + off, nt_base, &pa2) != ENGINE_OK ||
@@ -329,14 +372,19 @@ static u64 find_kernel_cr3(engine_ctx* ctx, engine_ops* ops, u64 nt_base) {
                 u8 mz[2] = {0, 0};
                 if (engine_phys_copy(ctx, ops, pa2, mz, 2, 0) != ENGINE_OK)
                     continue;
-                if (mz[0] == 'M' && mz[1] == 'Z')
+                if (mz[0] == 'M' && mz[1] == 'Z') {
+                    if (g_prm)
+                        g_prm->out_read_crc = candidates;
                     return pa + off;
+                }
             }
             if (g_prm)
                 g_prm->out_ioctl_pairs = (u32)((pa >> 12) & 0xFFFFFFFFu);
             pa += cur;
         }
     }
+    if (g_prm)
+        g_prm->out_read_crc = candidates;
     return 0;
     #undef SCAN_SPAN
     #undef SCAN_MAX_RANGES
@@ -559,9 +607,6 @@ static void payload_fail(robrun_params* prm, u32 status) {
 }
 
 static void payload_body(robrun_params* prm) {
-    engine_ctx ctx;
-    engine_ops ops;
-    engine_cache cache;
     u8 pattern[64];
     u8 written[64];
 
@@ -652,25 +697,25 @@ static void payload_body(robrun_params* prm) {
     prm->out_status = 120;
 
     /* 4. engine context + kernel bootstrap (build-independent) */
-    engine_ctx_init(&ctx);
-    ops.user = 0;
-    ops.map = w32_map;
-    ops.unmap = w32_unmap;
-    ops.view_copy = w32_view_copy;
-    ctx.device = g_device;
-    ctx.phys_upper = g_ram_upper;
+    engine_ctx_init(&g_ctx);
+    g_ops.user = 0;
+    g_ops.map = w32_map;
+    g_ops.unmap = w32_unmap;
+    g_ops.view_copy = w32_view_copy;
+    g_ctx.device = g_device;
+    g_ctx.phys_upper = g_ram_upper;
 
     if (prm->nt_base == 0 || prm->psi_rva == 0) {
         payload_fail(prm, ROBRUN_STATUS_NO_SELF);
         return;
     }
-    u64 cr3_0 = find_kernel_cr3(&ctx, &ops, prm->nt_base);
+    u64 cr3_0 = find_kernel_cr3(&g_ctx, &g_ops, prm->nt_base);
     if (!cr3_0) { payload_fail(prm, ROBRUN_STATUS_NO_SELF); return; }
     g_sys_cr3 = cr3_0;
     prm->out_status = 130;
 
     u64 sys_eproc_va = 0;
-    if (!read_kernel_va(&ctx, &ops, cr3_0, prm->nt_base + prm->psi_rva,
+    if (!read_kernel_va(&g_ctx, &g_ops, cr3_0, prm->nt_base + prm->psi_rva,
                         &sys_eproc_va, 8) || !is_kernel_va(sys_eproc_va)) {
         payload_fail(prm, ROBRUN_STATUS_NO_SELF);
         return;
@@ -679,7 +724,7 @@ static void payload_body(robrun_params* prm) {
     prm->out_status = 131;
 
     static u8 ebuf[0x800];
-    if (!derive_eprocess_layout(&ctx, &ops, sys_eproc_va, ebuf)) {
+    if (!derive_eprocess_layout(&g_ctx, &g_ops, sys_eproc_va, ebuf)) {
         payload_fail(prm, ROBRUN_STATUS_NO_SELF);
         return;
     }
@@ -690,40 +735,45 @@ static void payload_body(robrun_params* prm) {
     u64 self_dtb = 0, self_eproc = 0, self_base = 0;
     u64 tgt_dtb = 0, tgt_eproc = 0, tgt_base = 0;
     if (prm->host_pid == 0 ||
-        !find_process_by_pid(&ctx, &ops, prm->host_pid,
+        !find_process_by_pid(&g_ctx, &g_ops, prm->host_pid,
                              &self_eproc, &self_dtb, &self_base)) {
         payload_fail(prm, ROBRUN_STATUS_NO_SELF);
         return;
     }
     prm->out_status = 150;
-    if (!find_process_by_name(&ctx, &ops, prm->target_name,
+    if (!find_process_by_name(&g_ctx, &g_ops, prm->target_name,
                               &tgt_eproc, &tgt_dtb, &tgt_base)) {
         payload_fail(prm, ROBRUN_STATUS_NO_TARGET);
         return;
     }
     prm->out_status = 151;
-    tgt_base = derive_base_offset(&ctx, &ops, tgt_eproc, tgt_dtb);
+    tgt_base = derive_base_offset(&g_ctx, &g_ops, tgt_eproc, tgt_dtb);
+    g_tgt_cr3 = tgt_dtb;
+    g_marker_va = prm->marker_va;
+    g_marker_size = prm->marker_size;
+    g_write_tick = prm->write_tick;
+    g_params = prm;
     prm->out_self_cr3 = self_dtb;
     prm->out_target_cr3 = tgt_dtb;
     prm->out_target_eproc = tgt_eproc;
     prm->out_target_base = tgt_base;
 
     /* 6. identity map into our own page tables (cf. init routine) */
-    ctx.pml4_base2 = self_dtb;
-    if (engine_setup_identity_map(&ctx, &ops, self_dtb) != ENGINE_OK) {
+    g_ctx.pml4_base2 = self_dtb;
+    if (engine_setup_identity_map(&g_ctx, &g_ops, self_dtb) != ENGINE_OK) {
         payload_fail(prm, ROBRUN_STATUS_NO_IDENTITY);
         return;
     }
-    prm->out_identity_va = ctx.identity_va;
+    prm->out_identity_va = g_ctx.identity_va;
     prm->out_status = 160;
 
     /* 7. read the planted pattern from the target */
-    engine_cache_init(&cache);
-    cache.cr3 = tgt_dtb;
-    cache.generation = ctx.generation;
+    engine_cache_init(&g_cache);
+    g_cache.cr3 = tgt_dtb;
+    g_cache.generation = g_ctx.generation;
 
     mem_set(pattern, 0, sizeof(pattern));
-    if (engine_mem_access(&ctx, &ops, &cache, tgt_dtb, prm->marker_va,
+    if (engine_mem_access(&g_ctx, &g_ops, &g_cache, tgt_dtb, prm->marker_va,
                           pattern, prm->marker_size, 0) != ENGINE_OK) {
         payload_fail(prm, ROBRUN_STATUS_READ_FAIL);
         return;
@@ -737,7 +787,7 @@ static void payload_body(robrun_params* prm) {
         mem_set(written, 0, sizeof(written));
         for (u32 i = 0; i < prm->marker_size && i < 64; i += 8)
             mem_copy(written + i, &prm->write_tick, 8);
-        if (engine_mem_access(&ctx, &ops, &cache, tgt_dtb, prm->marker_va,
+        if (engine_mem_access(&g_ctx, &g_ops, &g_cache, tgt_dtb, prm->marker_va,
                               written, prm->marker_size, 1) != ENGINE_OK) {
             payload_fail(prm, ROBRUN_STATUS_WRITE_FAIL);
             return;
@@ -748,7 +798,16 @@ static void payload_body(robrun_params* prm) {
     prm->out_ioctl_pairs = g_ioctl_pairs;
     prm->out_status = ROBRUN_STATUS_OK;
     prm->out_done = 1;
+    gui_start(pe_export_by_hash, fnv1a_lower);   /* menu thread keeps the host alive */
 }
+
+int rr_read(u64 cr3, u64 va, void* buf, u64 len) {
+    return engine_mem_access(&g_ctx, &g_ops, &g_cache, cr3, va, buf, len, 0);
+}
+int rr_write(u64 cr3, u64 va, const void* buf, u64 len) {
+    return engine_mem_access(&g_ctx, &g_ops, &g_cache, cr3, va, (void*)buf, len, 1);
+}
+#include "gui.c"
 
 /* thread entry — the params block lives in the .params section, filled by
    the loader before the thread starts */
