@@ -68,7 +68,7 @@ int run_probe(void) {
     printf("probe: pattern planted at VA %p\n", (void*)scratch);
 
     uint64_t found = 0;
-    uint64_t tops[2] = { 0xA0000000ull, 0x800000000ull };
+    uint64_t tops[2] = { 0xA0000000ull, 0x1000000000ull };
     uint64_t bots[2] = { 0x100000ull,  0x100000000ull };
     for (unsigned r = 0; r < 2 && !found; r++) {
         if (bots[r] >= tops[r]) continue;

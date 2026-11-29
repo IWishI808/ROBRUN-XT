@@ -185,10 +185,10 @@ static u64 f_find_ldr_head(u64 ldr) {
 
 static u64 f_mod(const char* lower) {
     u64 peb = f_target_peb();
-    if (g_prm) g_prm->out_written[48] = (u8)(0xA0 | (f_ok(peb) ? 1 : 0));
+    if (g_prm) g_prm->out_dbg[40] = (u8)(0xA0 | (f_ok(peb) ? 1 : 0));
     if (!f_ok(peb)) return 0;
     u64 ldr = f_r8(peb + 0x18);
-    if (g_prm) g_prm->out_written[49] = (u8)(0xB0 | (f_ok(ldr) ? 1 : 0));
+    if (g_prm) g_prm->out_dbg[41] = (u8)(0xB0 | (f_ok(ldr) ? 1 : 0));
     if (!f_ok(ldr)) return 0;
     u64 n = 0;
     while (lower[n]) n++;
@@ -205,10 +205,10 @@ static u64 f_mod(const char* lower) {
     }
 
     u64 head = f_find_ldr_head(ldr);
-    if (g_prm) g_prm->out_written[50] = (u8)(0xC0 | (head ? 1 : 0));
+    if (g_prm) g_prm->out_dbg[42] = (u8)(0xC0 | (head ? 1 : 0));
     if (!head) return 0;
     u64 cur = f_r8(head);
-    if (g_prm) g_prm->out_written[51] = (u8)(0xD0 | (f_ok(cur) ? 1 : 0));
+    if (g_prm) g_prm->out_dbg[43] = (u8)(0xD0 | (f_ok(cur) ? 1 : 0));
     for (int i = 0; i < 512 && f_ok(cur) && cur != head; i++) {
         if (f_entry_name_is(cur, lower, n)) {
             u64 base = f_entry_dllbase(cur);

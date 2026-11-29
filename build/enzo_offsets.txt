@@ -1,0 +1,8 @@
+.symfix
+.reload nt
+dt nt!_EPROCESS DirectoryTableBase
+dt nt!_EPROCESS UniqueProcessId
+dt nt!_EPROCESS ActiveProcessLinks
+dt nt!_EPROCESS ImageFileName
+dt nt!_EPROCESS ImageBase
+q

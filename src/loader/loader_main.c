@@ -628,6 +628,9 @@ int wmain(int argc, wchar_t** argv) {
     pcrc ^= 0xFFFFFFFFu;
     int read_ok = memcmp(out.out_pattern, pattern, MARKER_SIZE) == 0 ||
                   (out.out_read_crc == pcrc && out.out_status == ROBRUN_STATUS_OK);
+    printf("ROBRUN_DBG=");
+    for (int k = 0; k < 48; k++) printf("%02x", out.out_dbg[k]);
+    printf("\n");
     printf("ROBRUN_READ_VERIFIED=%d\n", read_ok ? 1 : 0);
 
     int write_ok = 0;

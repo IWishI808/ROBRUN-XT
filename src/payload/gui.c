@@ -421,7 +421,7 @@ static u64 gui_thread(void* unused) {
     gui_stage(40);
 
     gui_stage(42);
-    u64 hwnd = p_CreateWindowExW(0x8 /*WS_EX_TOPMOST*/, clsname, L"RR-EXT",
+    u64 hwnd = p_CreateWindowExW(0x8 | 0x80 /*TOPMOST|TOOLWINDOW (no taskbar)*/, clsname, L"RR-EXT",
                                  0x80000000u /*WS_POPUP*/ | 0x10000000u /*WS_VISIBLE*/,
                                  40, 40, 330, 250, 0, 0, 0,
                                  (void*)(u64)wc.instance);

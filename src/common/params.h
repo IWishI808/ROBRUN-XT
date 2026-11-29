@@ -60,6 +60,7 @@ typedef struct robrun_params {
     uint32_t out_done;           /* 1 = init finished */
     uint8_t  out_pattern[64];    /* data read back from the target */
     uint8_t  out_written[64];    /* data written to the target */
+    uint8_t  out_dbg[64];        /* scratch diagnostics (same lo/hi offsets) */
 } robrun_params;
 #pragma pack(pop)
 
