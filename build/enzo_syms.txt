@@ -1,0 +1,7 @@
+.symfix
+.reload nt
+? nt
+x nt!MmPhysicalMemoryBlock
+x nt!PsInitialSystemProcess
+x nt!KdDebuggerDataBlock
+q
