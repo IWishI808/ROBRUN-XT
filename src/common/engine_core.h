@@ -83,6 +83,7 @@ typedef struct engine_cache {
     uint32_t generation;        /* must match ctx->generation */
     unsigned have_pml4, have_pdpt, have_pd, have_pt;
     uint64_t pml4[512], pdpt[512], pd[512], pt[512];
+    uint64_t pdpt_key, pd_key, pt_key;   /* parent table phys each page belongs to */
 } engine_cache;
 
 extern int engine_last_walk_stage;   /* last cached-walk failure point */

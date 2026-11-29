@@ -429,6 +429,19 @@ int wmain(int argc, wchar_t** argv) {
     prm.flags = do_write ? ROBRUN_FLAG_WRITE_DEMO : 0;
     prm.host_pid = host_pid;
     prm.target_pid = target_pid;   /* exact match, not just name */
+    {
+        PROCESS_BASIC_INFORMATION_MIN pbi;
+        memset(&pbi, 0, sizeof(pbi));
+        typedef LONG (NTAPI *fn_qip)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        fn_qip qip = (fn_qip)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                            "NtQueryInformationProcess");
+        ULONG rl = 0;
+        if (qip && qip(target, 0 /* ProcessBasicInformation */,
+                       &pbi, sizeof(pbi), &rl) == 0) {
+            prm.reserved4 = (uint32_t)(uintptr_t)pbi.PebBaseAddress;         /* PEB low */
+            prm.reserved3 = (uint32_t)((uint64_t)pbi.PebBaseAddress >> 32);  /* PEB high */
+        }
+    }
     prm.marker_va = marker_va;
     prm.marker_size = MARKER_SIZE;
     {

@@ -31,6 +31,9 @@ void engine_cache_init(engine_cache* cache) {
     cache->have_pdpt = 0;
     cache->have_pd = 0;
     cache->have_pt = 0;
+    cache->pdpt_key = 0;
+    cache->pd_key = 0;
+    cache->pt_key = 0;
 }
 
 /* ---- simple lock replica (ctx +0x1080) ---- */
@@ -233,10 +236,11 @@ int engine_walk_cached(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
     }
     uint64_t pdpt_phys = pml4e & ROBRUN_PAGE_MASK;
 
-    if (!cache->have_pdpt) {
+    if (!cache->have_pdpt || cache->pdpt_key != pdpt_phys) {
         if (cache_load_page(ctx, ops, pdpt_phys, cache->pdpt) != ENGINE_OK)
             return ENGINE_ERR_MAP;
         cache->have_pdpt = 1;
+        cache->pdpt_key = pdpt_phys;
     }
     uint64_t pdpte = cache->pdpt[(va >> 30) & 0x1FF];
     if ((pdpte & 0x1) == 0) { engine_last_walk_stage = 2; return ENGINE_ERR_NOTPRES; }
@@ -245,11 +249,12 @@ int engine_walk_cached(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
         return ENGINE_OK;
     }
 
-    if (!cache->have_pd) {
+    if (!cache->have_pd || cache->pd_key != (pdpte & ROBRUN_PAGE_MASK)) {
         if (cache_load_page(ctx, ops, pdpte & ROBRUN_PAGE_MASK, cache->pd)
             != ENGINE_OK)
             return ENGINE_ERR_MAP;
         cache->have_pd = 1;
+        cache->pd_key = pdpte & ROBRUN_PAGE_MASK;
     }
     uint64_t pde = cache->pd[(va >> 21) & 0x1FF];
     if ((pde & 0x1) == 0) { engine_last_walk_stage = 3; return ENGINE_ERR_NOTPRES; }
@@ -258,11 +263,12 @@ int engine_walk_cached(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
         return ENGINE_OK;
     }
 
-    if (!cache->have_pt) {
+    if (!cache->have_pt || cache->pt_key != (pde & ROBRUN_PAGE_MASK)) {
         if (cache_load_page(ctx, ops, pde & ROBRUN_PAGE_MASK, cache->pt)
             != ENGINE_OK)
             return ENGINE_ERR_MAP;
         cache->have_pt = 1;
+        cache->pt_key = pde & ROBRUN_PAGE_MASK;
     }
     uint64_t pte = cache->pt[(va >> 12) & 0x1FF];
     if ((pte & 0x1) == 0) { engine_last_walk_stage = 4; return ENGINE_ERR_NOTPRES; }

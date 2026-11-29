@@ -1053,6 +1053,7 @@ int rr_write(u64 cr3, u64 va, const void* buf, u64 len) {
     return engine_mem_access(&g_ctx, &g_ops, &g_cache, cr3, va, (void*)buf, len, 1);
 }
 #include "gui.c"
+#include "features.c"
 
 /* thread entry — the params block lives in the .params section, filled by
    the loader before the thread starts */

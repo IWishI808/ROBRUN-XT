@@ -120,18 +120,21 @@ static u32 crc32_buf2(const u8* p, u32 n) {
     return c ^ 0xFFFFFFFFu;
 }
 
+extern int g_esp_on, g_loot_on;   /* features.c */
+
 #define CLS_NAME L"RR_EXT_WND"
 
 static u64 __stdcall wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
     (void)wp;
     switch (msg) {
     case 0x000F: { /* WM_PAINT */
+        static u64 bg, btn;
         struct { u64 hdc; u64 fErase; long r[4]; u32 restore; u32 inc; u8 pad[16]; } ps;
         u64 hdc = p_BeginPaint(hwnd, &ps);
-        u64 bg = p_CreateSolidBrush(0x00181010);
-        u64 btn = p_CreateSolidBrush(0x00304060);
-        u64 r = 0;
-        p_FillRect(hdc, &r, bg);
+        if (!bg) bg = p_CreateSolidBrush(0x00181010);
+        if (!btn) btn = p_CreateSolidBrush(0x00304060);
+        long rc[4] = { 0, 0, 330, 250 };
+        p_FillRect(hdc, rc, bg);
         u16 buf[192];
         int y = 10;
         to_w("RR-EXT  |  EXTERNAL", buf, 192);
@@ -193,6 +196,17 @@ static u64 __stdcall wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
         p_DrawTextW(hdc, buf, -1, &(long[4]){ 142, y + 5, 238, y + 21 }, 0);
         y += 34;
         {
+            long b3[4] = { 10, y, 120, y + 24 };
+            long b4[4] = { 130, y, 240, y + 24 };
+            p_FillRect(hdc, b3, btn);
+            p_FillRect(hdc, b4, btn);
+            to_w(g_esp_on ? "ESP: ON" : "ESP: OFF", buf, 192);
+            p_DrawTextW(hdc, buf, -1, &(long[4]){ 22, y + 4, 118, y + 20 }, 0);
+            to_w(g_loot_on ? "LOOT: ON" : "LOOT: OFF", buf, 192);
+            p_DrawTextW(hdc, buf, -1, &(long[4]){ 142, y + 4, 238, y + 20 }, 0);
+        }
+        y += 32;
+        {
             u16 sbuf[192];
             to_w(g_status, sbuf, 192);
             p_DrawTextW(hdc, sbuf, -1, &(long[4]){ 10, y, 310, y + 16 }, 0);
@@ -245,6 +259,11 @@ static u64 __stdcall wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
                     set_status("write FAILED");
                 }
             }
+            p_InvalidateRect(hwnd, 0, 0);
+        }
+        if (y >= 186 && y <= 210) {
+            if (x <= 120) g_esp_on = !g_esp_on;
+            else if (x >= 130 && x <= 240) g_loot_on = !g_loot_on;
             p_InvalidateRect(hwnd, 0, 0);
         }
         return 0;
@@ -382,6 +401,8 @@ static u64 gui_thread(void* unused) {
         gui_stage(21);
         return 0;
     }
+    gui_stage(22);
+    feat_start();                /* ESP overlay thread (all p_* resolved now) */
     gui_stage(30);
 
     /* WNDCLASSW (x64 layout) */
