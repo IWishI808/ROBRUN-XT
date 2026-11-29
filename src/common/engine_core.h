@@ -127,7 +127,7 @@ int engine_mem_access(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
 #define ENGINE_IDENTITY_PDPTE_FLAGS 0x87ull
 #define ENGINE_IDENTITY_GIB_COUNT 256ull
 int engine_setup_identity_map(engine_ctx* ctx, engine_ops* ops,
-                              uint64_t own_pml4_phys);
+                              uint64_t own_pml4_phys, uint64_t bytes);
 
 /* Simple spinlock replica for the ctx lock at +0x1080 (single-thread tests
    always succeed; the Windows payload uses InterlockedCompareExchange). */
