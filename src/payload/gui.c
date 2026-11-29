@@ -279,6 +279,37 @@ static u64 __stdcall wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
     return 0;
 }
 
+/* resolve from user32, then gdi32 (loaded on demand) — CreateSolidBrush and
+   friends are gdi32-only exports */
+static u64 load_module_by_name(const char* lowername) {
+    u64 m = find_module(lowername);
+    if (m) return m;
+    typedef NTSTATUS (*fn_LdrLoadDll)(u16*, u32*, UNS64*, u64*);
+    u64 ntdll = find_module("ntdll.dll");
+    if (!ntdll) return 0;
+    fn_LdrLoadDll ld = (fn_LdrLoadDll)resolve(ntdll, "LdrLoadDll");
+    if (!ld) return 0;
+    u16 wname[64];
+    u64 n = 0;
+    while (lowername[n] && n < 60) { wname[n] = (u16)(u8)lowername[n]; n++; }
+    wname[n] = 0;
+    UNS64 un;
+    un.len = (u16)(n * 2);
+    un.max = (u16)((n + 1) * 2);
+    un.pad = 0;
+    un.buffer = (u64)wname;
+    u64 h = 0;
+    if (ld(0, 0, &un, &h) != 0) return 0;
+    return h;
+}
+
+static u64 resolve_gdi(u64 u32b, const char* name) {
+    u64 r = resolve(u32b, name);
+    if (r) return r;
+    u64 g = load_module_by_name("gdi32.dll");
+    return g ? resolve(g, name) : 0;
+}
+
 static void gui_stage(u8 v) {
     if (g_prm)
         g_prm->out_written[47] = v;
@@ -314,19 +345,43 @@ static u64 gui_thread(void* unused) {
     p_TranslateMessage = (void*)resolve(u32b, "TranslateMessage");
     p_DispatchMessageW = (void*)resolve(u32b, "DispatchMessageW");
     p_PostQuitMessage = (void*)resolve(u32b, "PostQuitMessage");
-    p_BeginPaint = (void*)resolve(u32b, "BeginPaint");
-    p_EndPaint = (void*)resolve(u32b, "EndPaint");
-    p_FillRect = (void*)resolve(u32b, "FillRect");
-    p_DrawTextW = (void*)resolve(u32b, "DrawTextW");
+    p_BeginPaint = (void*)resolve_gdi(u32b, "BeginPaint");
+    p_EndPaint = (void*)resolve_gdi(u32b, "EndPaint");
+    p_FillRect = (void*)resolve_gdi(u32b, "FillRect");
+    p_DrawTextW = (void*)resolve_gdi(u32b, "DrawTextW");
     p_InvalidateRect = (void*)resolve(u32b, "InvalidateRect");
     p_SetTimer = (void*)resolve(u32b, "SetTimer");
     p_SetWindowPos = (void*)resolve(u32b, "SetWindowPos");
-    p_CreateSolidBrush = (void*)resolve(u32b, "CreateSolidBrush");
+    p_CreateSolidBrush = (void*)resolve_gdi(u32b, "CreateSolidBrush");
     if (!p_RegisterClassW || !p_CreateWindowExW || !p_GetMessageW ||
         !p_DrawTextW || !p_BeginPaint || !p_SetTimer || !p_DefWindowProcW ||
         !p_ShowWindow || !p_DispatchMessageW || !p_EndPaint || !p_FillRect ||
         !p_InvalidateRect || !p_CreateSolidBrush || !p_TranslateMessage ||
-        !p_PostQuitMessage) { gui_stage(21); return 0; }
+        !p_PostQuitMessage) {
+        u32 mask = 0;
+        if (!p_RegisterClassW)   mask |= 1u << 0;
+        if (!p_CreateWindowExW)  mask |= 1u << 1;
+        if (!p_GetMessageW)      mask |= 1u << 2;
+        if (!p_DrawTextW)        mask |= 1u << 3;
+        if (!p_BeginPaint)       mask |= 1u << 4;
+        if (!p_SetTimer)         mask |= 1u << 5;
+        if (!p_DefWindowProcW)   mask |= 1u << 6;
+        if (!p_ShowWindow)       mask |= 1u << 7;
+        if (!p_DispatchMessageW) mask |= 1u << 8;
+        if (!p_EndPaint)         mask |= 1u << 9;
+        if (!p_FillRect)         mask |= 1u << 10;
+        if (!p_InvalidateRect)   mask |= 1u << 11;
+        if (!p_CreateSolidBrush) mask |= 1u << 12;
+        if (!p_TranslateMessage) mask |= 1u << 13;
+        if (!p_PostQuitMessage)  mask |= 1u << 14;
+        if (g_prm) {
+            mem_copy((u8*)g_prm->out_written + 42, &mask, 4);
+            g_prm->out_written[41] = (u8)(resolve(u32b, "RegisterClassW") ? 1 : 0);
+            g_prm->out_written[40] = (u8)find_module("gdi32.dll");
+        }
+        gui_stage(21);
+        return 0;
+    }
     gui_stage(30);
 
     /* WNDCLASSW (x64 layout) */
