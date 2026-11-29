@@ -33,7 +33,7 @@ typedef struct robrun_params {
     uint32_t api_version;
     uint32_t flags;
     uint32_t host_pid;           /* pid of OUR mpnotify host (self match) */
-    uint32_t reserved0;
+    uint32_t target_pid;         /* pid of the target process (was reserved0) */
     uint32_t reserved2;
     uint64_t marker_va;          /* target VA of the planted pattern */
     uint32_t marker_size;        /* pattern size in bytes */

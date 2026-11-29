@@ -1,0 +1,8 @@
+.symfix
+.reload nt
+r @$t0 = ffffbd01bd38c080
+.printf /D "LOADER DTB %p\n", poi(@$t0+0x28)
+.printf /D "PML4[0] %p\n", poi(@$t0+0x28)
+!dq 704e67000 L10
+.printf /D "LOADER PEB %p\n", poi(@$t0+0x390)
+q

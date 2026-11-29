@@ -1,0 +1,6 @@
+.symfix
+.reload nt
+r @$t0 = poi(nt!PsInitialSystemProcess)
+.printf /D "USER_DTB %p\n", poi(@$t0+0x158)
+.printf /D "DTB %p\n", poi(@$t0+0x28)
+q

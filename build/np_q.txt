@@ -1,0 +1,4 @@
+.symfix
+.reload nt
+!process 0 0 notepad.exe
+q

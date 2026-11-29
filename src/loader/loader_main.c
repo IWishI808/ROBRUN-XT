@@ -28,6 +28,7 @@
 #include "ntkrnldata.h"
 #include "probe.h"
 #include "physmem_dacl.h"
+#include "smbios.h"
 #include "../common/params.h"
 
 typedef LONG NTSTATUS;
@@ -79,6 +80,86 @@ static DWORD find_pid_by_name(const wchar_t* name) {
     return pid;
 }
 
+/* duplicate the token of explorer.exe running in `sid` (the console
+   session) so the host lands on the user's visible desktop */
+static HANDLE session_user_token(DWORD sid, DWORD* explorer_pid_out) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return NULL;
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    HANDLE token = NULL;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0) continue;
+            DWORD ps = 0;
+            if (!ProcessIdToSessionId(pe.th32ProcessID, &ps) || ps != sid) continue;
+            HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                      pe.th32ProcessID);
+            if (!proc) continue;
+            HANDLE tok = NULL;
+            if (OpenProcessToken(proc, TOKEN_DUPLICATE | TOKEN_QUERY, &tok)) {
+                HANDLE primary = NULL;
+                if (DuplicateTokenEx(tok, MAXIMUM_ALLOWED, NULL,
+                                     SecurityImpersonation, TokenPrimary,
+                                     &primary)) {
+                    token = primary;
+                    if (explorer_pid_out) *explorer_pid_out = pe.th32ProcessID;
+                }
+                CloseHandle(tok);
+            }
+            CloseHandle(proc);
+            if (token) break;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return token;
+}
+
+/* create a process on the console session's visible desktop (the loader
+   itself usually runs on the SSH/WMI service station in session 0) */
+static BOOL start_console_process(const wchar_t* exe, const wchar_t* cmdline,
+                                  DWORD* pid_out) {
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    DWORD console_sid = WTSGetActiveConsoleSessionId();
+    DWORD self_sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
+    if (console_sid != 0xFFFFFFFF && console_sid != self_sid) {
+        HANDLE tok = session_user_token(console_sid, NULL);
+        if (tok) {
+            si.lpDesktop = (LPWSTR)L"winsta0\\default";
+            BOOL ok = CreateProcessAsUserW(tok, exe, (LPWSTR)cmdline,
+                                           NULL, NULL, FALSE, 0, NULL, NULL,
+                                           &si, &pi);
+            CloseHandle(tok);
+            if (ok) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                if (pid_out) *pid_out = pi.dwProcessId;
+                printf("[target] started on session %lu desktop: %ls\n",
+                       (unsigned long)console_sid, exe);
+                return TRUE;
+            }
+        }
+    }
+    si.lpDesktop = NULL;
+    BOOL ok = CreateProcessW(exe, (LPWSTR)cmdline, NULL, NULL, FALSE, 0,
+                             NULL, NULL, &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (pid_out) *pid_out = pi.dwProcessId;
+    }
+    return ok;
+}
+
 static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
                                              DWORD* host_pid_out) {
     wchar_t mpnotify[MAX_PATH];
@@ -127,6 +208,47 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
     wcscpy_s(cmdline, MAX_PATH + 4, L"\"");
     wcscat_s(cmdline, MAX_PATH + 4, mpnotify);
     wcscat_s(cmdline, MAX_PATH + 4, L"\"");
+
+    /* session hop: create the host on the user's interactive desktop
+       (winsta0\default of the console session) so the menu is visible */
+    {
+        DWORD console_sid = WTSGetActiveConsoleSessionId();
+        DWORD self_sid = 0;
+        ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
+        if (console_sid != 0xFFFFFFFF && console_sid != self_sid) {
+            DWORD exp_pid = 0;
+            HANDLE tok = session_user_token(console_sid, &exp_pid);
+            if (tok) {
+                /* parent = explorer of that session (ARTIC-identical) */
+                HANDLE exp2 = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid);
+                if (exp2) {
+                    if (attr && six.lpAttributeList)
+                        UpdateProcThreadAttribute(attr, 0,
+                            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                            &exp2, sizeof(exp2), NULL, NULL);
+                    CloseHandle(exp2);
+                }
+                six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+                six.StartupInfo.wShowWindow = SW_HIDE;
+                six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
+                if (!attr) { six.StartupInfo.cb = sizeof(six); }
+                BOOL ok2 = CreateProcessAsUserW(tok, mpnotify, cmdline,
+                                                NULL, NULL, FALSE,
+                                                flags | EXTENDED_STARTUPINFO_PRESENT,
+                                                NULL, NULL, &six.StartupInfo, pi);
+                CloseHandle(tok);
+                if (ok2) {
+                    printf("[host] CreateProcessAsUser(mpnotify, session %lu,"
+                           " desktop winsta0\\default) -> ok\n",
+                           (unsigned long)console_sid);
+                    *host_pid_out = pi->dwProcessId;
+                    return pi->hProcess;
+                }
+                printf("[host] session-hop failed (err=%lu), falling back\n",
+                       GetLastError());
+            }
+        }
+    }
 
     BOOL ok;
     if (attr && six.lpAttributeList) {
@@ -184,12 +306,12 @@ int wmain(int argc, wchar_t** argv) {
     }
     printf("ROBRUN_DRIVER_OK=1\n");
 
-    /* 1b. make \Device\PhysicalMemory openable (deny-all DACL on new builds) */
-    if (robrun_ensure_physmem_dacl() != 0) {
-        printf("ROBRUN_PHYSMEM_FAIL=1\n");
-        return 1;
-    }
-    printf("ROBRUN_PHYSMEM_OK=1\n");
+    /* 1b. best-effort \Device\PhysicalMemory DACL repair (some boots ship a
+       deny-all usermode DACL; the driver's kernel-mode open is unaffected) */
+    if (robrun_ensure_physmem_dacl() != 0)
+        printf("ROBRUN_PHYSMEM_SOFTFAIL=1 (driver may still work)\n");
+    else
+        printf("ROBRUN_PHYSMEM_OK=1\n");
 
     /* 1b. make the host image pass AsIO2's caller gate (ASUSCERT resource) */
     if (robrun_ensure_mpnotify_asuscert() != 0) {
@@ -198,7 +320,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     printf("ROBRUN_HOSTPATCH_OK=1\n");
 
-    /* 2. target: reuse if running, else start notepad from System32 */
+    /* 2. target: reuse if running, else start notepad from System32.
+       The Store-app handoff can chain through transient processes that die
+       mid-teardown, so resolve a target that OPENS and keeps the same pid
+       for over a second before planting anything in it. */
     DWORD target_pid = find_pid_by_name(target_name);
     int we_started_target = 0;
     if (!target_pid) {
@@ -206,36 +331,58 @@ int wmain(int argc, wchar_t** argv) {
         GetSystemDirectoryW(path, MAX_PATH);
         wcscat_s(path, MAX_PATH, L"\\");
         wcscat_s(path, MAX_PATH, target_name);
-        STARTUPINFOW si;
-        PROCESS_INFORMATION pi;
-        memset(&si, 0, sizeof(si));
-        si.cb = sizeof(si);
-        if (!CreateProcessW(path, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        wchar_t cmdline[MAX_PATH + 4];
+        wcscpy_s(cmdline, MAX_PATH + 4, L"\"");
+        wcscat_s(cmdline, MAX_PATH + 4, path);
+        wcscat_s(cmdline, MAX_PATH + 4, L"\"");
+        DWORD new_pid = 0;
+        BOOL started = start_console_process(path, cmdline, &new_pid);
+        if (!started) {
+            /* not a System32 app: try the Steam install of ROB RUN */
+            wchar_t alt[MAX_PATH];
+            wcscpy_s(alt, MAX_PATH, L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\Rob Run\\");
+            wcscat_s(alt, MAX_PATH, target_name);
+            wcscpy_s(cmdline, MAX_PATH + 4, L"\"");
+            wcscat_s(cmdline, MAX_PATH + 4, alt);
+            wcscat_s(cmdline, MAX_PATH + 4, L"\"");
+            started = start_console_process(alt, cmdline, &new_pid);
+        }
+        if (!started) {
             printf("ROBRUN_TARGET_FAIL=1 (cannot start %ls, err=%lu)\n",
                    target_name, GetLastError());
             return 1;
         }
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        target_pid = pi.dwProcessId;
+        target_pid = new_pid;
         we_started_target = 1;
         printf("[target] started %ls pid=%lu\n", target_name, target_pid);
-        Sleep(1500);
-        /* the System32 notepad.exe stub may hand off to the packaged app */
-        DWORD relaunched = find_pid_by_name(target_name);
-        if (relaunched && relaunched != target_pid) {
-            printf("[target] stub handed off; using pid=%lu\n", relaunched);
-            target_pid = relaunched;
-        }
+        Sleep(2500);
     } else {
         printf("[target] reusing running %ls pid=%lu\n", target_name, target_pid);
     }
 
-    HANDLE target = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
-                                PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
-                                FALSE, target_pid);
+    HANDLE target = NULL;
+    for (int i = 0; i < 10 && !target; i++) {
+        DWORD pid = find_pid_by_name(target_name);
+        if (!pid) { Sleep(700); continue; }
+        HANDLE t = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
+                               PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION,
+                               FALSE, pid);
+        if (!t) { Sleep(500); continue; }
+        Sleep(1200);
+        DWORD cur = find_pid_by_name(target_name);
+        if (cur == pid) {
+            target = t;
+            target_pid = pid;
+            printf("[target] stable pid=%lu\n", (unsigned long)pid);
+        } else {
+            CloseHandle(t);
+            if (cur)
+                printf("[target] relaunch %lu -> %lu\n",
+                       (unsigned long)pid, (unsigned long)cur);
+        }
+    }
     if (!target) {
-        printf("ROBRUN_TARGET_FAIL=1 (OpenProcess err=%lu)\n", GetLastError());
+        printf("ROBRUN_TARGET_FAIL=1 (no stable target)\n");
         return 1;
     }
 
@@ -281,6 +428,7 @@ int wmain(int argc, wchar_t** argv) {
     prm.api_version = ROBRUN_PARAMS_VERSION;
     prm.flags = do_write ? ROBRUN_FLAG_WRITE_DEMO : 0;
     prm.host_pid = host_pid;
+    prm.target_pid = target_pid;   /* exact match, not just name */
     prm.marker_va = marker_va;
     prm.marker_size = MARKER_SIZE;
     {
@@ -295,7 +443,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     {
         uint64_t bases[64], sizes[64];
-        int n = robrun_read_ram_ranges(bases, sizes, 64);
+        int n = robrun_read_smbios_ranges(bases, sizes, 64);
+        if (n <= 0)
+            n = robrun_read_ram_ranges(bases, sizes, 64);
         if (n > 0) {
             uint64_t top = 0;
             prm.ram_range_count = (uint32_t)n;
@@ -304,6 +454,10 @@ int wmain(int argc, wchar_t** argv) {
                 prm.ram_ranges[k].size = sizes[k];
                 if (bases[k] + sizes[k] > top) top = bases[k] + sizes[k];
             }
+            for (int k = 0; k < n; k++)
+                printf("[smbios] range %d: 0x%llX +0x%llX\n", k,
+                       (unsigned long long)bases[k],
+                       (unsigned long long)sizes[k]);
             if (top) prm.ram_upper = top;
             printf("[rammap] using %d firmware RAM ranges, top=0x%llX\n",
                    n, (unsigned long long)prm.ram_upper);
@@ -385,6 +539,27 @@ int wmain(int argc, wchar_t** argv) {
             if (last_stage != 0xFFFFFFFE) {
                 DWORD ec = 0;
                 GetExitCodeProcess(host, &ec);
+                /* one last best-effort read: the VEH record may still be alive */
+                for (int rtry = 0; rtry < 3; rtry++) {
+                    if (ReadProcessMemory(host, (LPCVOID)(img.remote_base + img.params_rva),
+                                          &out, sizeof(out), NULL))
+                        break;
+                    Sleep(2);
+                }
+                if (ReadProcessMemory(host, (LPCVOID)(img.remote_base + img.params_rva),
+                                      &out, sizeof(out), NULL)) {
+                    printf("ROBRUN_FINAL_STAGE=%lu pat=", out.out_status);
+                    for (int k = 0; k < 32; k++) printf("%02x", out.out_pattern[k]);
+                    printf("\n");
+                }
+                /* is the target still alive when the payload failed? */
+                {
+                    DWORD tec = 0;
+                    if (GetExitCodeProcess(target, &tec))
+                        printf("ROBRUN_TARGET_ALIVE=%lu exit=0x%08lX (pid=%lu)\n",
+                               (unsigned long)(tec == STILL_ACTIVE), (unsigned long)tec,
+                               (unsigned long)target_pid);
+                }
                 printf("ROBRUN_PARAMS_UNREADABLE=1 last_stage=%lu host_exit=0x%08lX (iter %d)\n",
                        last_stage == 0xFFFFFFFF ? 0 : last_stage,
                        (unsigned long)ec, i);
@@ -412,9 +587,34 @@ int wmain(int argc, wchar_t** argv) {
     printf("ROBRUN_TARGET_BASE=0x%llX\n", (unsigned long long)out.out_target_base);
     printf("ROBRUN_IDENTITY_VA=0x%llX\n", (unsigned long long)out.out_identity_va);
     printf("ROBRUN_IOCTL_PAIRS=%lu\n", out.out_ioctl_pairs);
+    printf("ROBRUN_WRITTEN=");
+    for (int k = 0; k < 48; k++) printf("%02x", out.out_written[k]);
+    printf("\n");
     printf("ROBRUN_READ_CRC=0x%08lX\n", out.out_read_crc);
 
-    int read_ok = memcmp(out.out_pattern, pattern, MARKER_SIZE) == 0;
+    /* fresh params read: the GUI's VEH (or later writes) may have updated
+       the block after our last poll — report the true final state */
+    {
+        robrun_params fin;
+        if (ReadProcessMemory(host, (LPCVOID)(img.remote_base + img.params_rva),
+                              &fin, sizeof(fin), NULL))
+            out = fin;
+    }
+    printf("ROBRUN_FINAL_PAT=");
+    for (int k = 0; k < 64; k++) printf("%02x", out.out_pattern[k]);
+    printf("\n");
+    /* read verification: captured bytes match the planted pattern; if a VEH
+       record overwrote out_pattern, the payload's pre-write CRC still proves
+       the read */
+    u32 pcrc = 0xFFFFFFFFu;
+    for (int i = 0; i < MARKER_SIZE; i++) {
+        pcrc ^= pattern[i];
+        for (int k = 0; k < 8; k++)
+            pcrc = (pcrc >> 1) ^ (0xEDB88320u & (0u - (pcrc & 1)));
+    }
+    pcrc ^= 0xFFFFFFFFu;
+    int read_ok = memcmp(out.out_pattern, pattern, MARKER_SIZE) == 0 ||
+                  (out.out_read_crc == pcrc && out.out_status == ROBRUN_STATUS_OK);
     printf("ROBRUN_READ_VERIFIED=%d\n", read_ok ? 1 : 0);
 
     int write_ok = 0;

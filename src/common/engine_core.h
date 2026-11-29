@@ -61,6 +61,8 @@ typedef struct engine_ops {
 typedef struct engine_ctx {
     uint64_t handle;            /* +0x10 last section handle */
     uint64_t identity_va;       /* +0x18 1:1 physical window base (0 = none) */
+    uint64_t identity_handle;   /* persistent window: section handle */
+    uint64_t identity_object;   /* persistent window: section object */
     uint64_t pml4_base;         /* +0x20 walker CR3 (default request CR3) */
     uint64_t pml4_base2;        /* +0x28 second PML4 base (own CR3 / setup) */
     uint64_t phys_upper;        /* +0x48 physical memory upper bound */
@@ -79,9 +81,14 @@ typedef struct engine_ctx {
 typedef struct engine_cache {
     uint64_t cr3;               /* CR3 the cache is keyed on (0 = unused) */
     uint32_t generation;        /* must match ctx->generation */
-    unsigned have_pdpt, have_pd, have_pt;
-    uint64_t pdpt[512], pd[512], pt[512];
+    unsigned have_pml4, have_pdpt, have_pd, have_pt;
+    uint64_t pml4[512], pdpt[512], pd[512], pt[512];
 } engine_cache;
+
+extern int engine_last_walk_stage;   /* last cached-walk failure point */
+extern unsigned long long engine_last_pml4e; /* foreign PML4E the walk saw */
+extern uint64_t* engine_last_pml4_page; /* the loaded foreign PML4 page */
+extern unsigned long long engine_last_cr3;   /* CR3 of the loaded PML4 */
 
 void engine_ctx_init(engine_ctx* ctx);
 void engine_cache_init(engine_cache* cache);
@@ -116,7 +123,7 @@ int engine_mem_access(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
    pick the first free slot, write PML4E 0x17 there and 256 PDPTEs
    (j<<30)|0x87 at physical 0x17000, then record the window VA. */
 #define ENGINE_IDENTITY_PDPT_PHYS 0x17000ull
-#define ENGINE_IDENTITY_PML4E     0x17ull
+#define ENGINE_IDENTITY_PML4E     0x17017ull /* PFN 0x17 (phys 0x17000) | P|RW|US|A */
 #define ENGINE_IDENTITY_PDPTE_FLAGS 0x87ull
 #define ENGINE_IDENTITY_GIB_COUNT 256ull
 int engine_setup_identity_map(engine_ctx* ctx, engine_ops* ops,

@@ -81,35 +81,23 @@ int main(void) {
     CHECK(memcmp(out, m.mem + LP2M_PHYS + 0x1FF0, 8) == 0);
     CHECK(m.map_calls == maps_before + 7);
 
-    /* ---- 7. Identity-map setup (init replica) ---- */
+    /* ---- 7. Identity-map setup: one persistent 256 GiB view @ PA 0 ---- */
     maps_before = m.map_calls;
+    unsigned unmaps_before7 = m.unmap_calls;
     {
         engine_ctx sctx; engine_ctx_init(&sctx);
-        /* occupy PML4 slot 0 so the first free slot is 1 (like a live host) */
-        phys_put64(&m, PML4_PHYS, 0x500001ull);
-        /* pre-register the window the setup will create (slot 1 << 39) */
-        m.views[0].view_base = (uint64_t)1 << 39;
-        m.views[0].phys      = 0;
-        m.views[0].bytes     = PHYS_SIZE;
-        m.views[0].live      = 1;
         CHECK(engine_setup_identity_map(&sctx, &ops, PML4_PHYS) == ENGINE_OK);
-        CHECK(sctx.identity_va == ((uint64_t)1 << 39));
-        /* PML4E written: PFN 0x17 with flags 0x17 */
-        CHECK(phys_get64(&m, PML4_PHYS + 8 * 1) == ENGINE_IDENTITY_PML4E);
-        /* PDPTEs written at physical 0x17000 */
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * 0) ==
-              (0ull | ENGINE_IDENTITY_PDPTE_FLAGS));
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * 1) ==
-              ((1ull << 30) | ENGINE_IDENTITY_PDPTE_FLAGS));
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * 255) ==
-              ((255ull << 30) | ENGINE_IDENTITY_PDPTE_FLAGS));
-        /* 1 PML4 page read + 1 PML4E write + 256 PDPTE writes, all temp;
-           the cached-PML4 refresh goes through the fresh identity window */
-        CHECK(m.map_calls == maps_before + 1 + 1 + 256);
-        CHECK(m.unmap_calls == m.map_calls);
-        /* cached PML4 was refreshed from the (modified) table */
-        CHECK(sctx.cached_pml4[1] == ENGINE_IDENTITY_PML4E);
+        CHECK(sctx.identity_va ==
+              (0x200000000000ull + 0x100000ull));   /* model slot-0 base @ PA 0 */
+        CHECK(m.map_calls == maps_before + 1);    /* exactly one map, no unmap */
+        CHECK(m.unmap_calls == unmaps_before7);
+        /* the window covers PA 0.. and the cached PML4 was refreshed
+           through it */
         CHECK(sctx.cached_pml4[A_PML4] == (PDPT_PHYS | 1));
+        /* a read through the window matches the model memory */
+        uint64_t w = 0;
+        CHECK(engine_phys_copy(&sctx, &ops, FRAME_A, &w, 8, 0) == ENGINE_OK);
+        CHECK(w == phys_get64(&m, FRAME_A));
     }
 
     /* ---- 8. Identity window: zero IOCTLs after setup ---- */
@@ -152,10 +140,11 @@ int main(void) {
         CHECK(val == phys_get64(&m, FRAME_C + 0x124));
         CHECK(m.map_calls == maps_before && m.unmap_calls == unmaps_before);
 
-        /* 1 GiB VA rejected on the cached path */
+        /* 1 GiB VA resolved on the cached path (same as the fresh walk) */
         uint64_t junk = 0;
         CHECK(engine_mem_access(&ictx, &ops, &icache, synth_cr3_a_masked(),
-                                VA_A_1G(0), &junk, 8, 0) == ENGINE_ERR_NOTPRES);
+                                VA_A_1G(0), &junk, 8, 0) == ENGINE_OK);
+        CHECK(junk == phys_get64(&m, LP1G_PHYS));
     }
 
     TEST_RESULT();

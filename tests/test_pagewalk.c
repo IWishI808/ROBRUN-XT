@@ -106,9 +106,10 @@ int main(void) {
         CHECK(pa == LP2M_PHYS + 0x123456);
         /* 1 GiB rejected on the cached path */
         CHECK(engine_walk_cached(&c2, &ops, &cache, synth_cr3_a_masked(),
-                                 VA_A_1G(0x0FEDCBA), &pa) == ENGINE_ERR_NOTPRES);
-        /* foreign CR3 requires (entry & 0x61) == 0x61: table B's PML4E is
-           PDPT2|1 (no user/accessed bits) -> rejected */
+                                 VA_A_1G(0x0FEDCBA), &pa) == ENGINE_OK);
+    CHECK(pa == LP1G_PHYS + 0x0FEDCBA);
+        /* foreign CR3 user VAs require present|user: table B's PML4E is
+           PDPT2|1 (no user bit) -> rejected (accessed bit is not required) */
         CHECK(engine_walk_cached(&c2, &ops, &cache, synth_cr3_b(),
                                  VA_B(0x77), &pa) == ENGINE_ERR_NOTPRES);
         /* generation bump invalidates cached pages but the walk still works */

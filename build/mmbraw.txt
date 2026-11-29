@@ -1,0 +1,5 @@
+.symfix
+.reload nt
+r @$t0 = poi(nt!MmPhysicalMemoryBlock)
+db @$t0 L40
+q

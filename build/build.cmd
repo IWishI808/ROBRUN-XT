@@ -21,7 +21,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\make_asuscert.ps1
 if errorlevel 1 (echo ASUSCERT_FAIL & exit /b 1)
 rc /nologo /fo asuscert.res loader_asuscert.rc
 if errorlevel 1 (echo RC_FAIL & exit /b 1)
-cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\rammap.c src\loader\ntkrnldata.c src\loader\probe.c src\loader\physmem_dacl.c src\loader\asio2_blob.c src\common\sha256.c /link /SUBSYSTEM:CONSOLE /OUT:out\loader.exe advapi32.lib psapi.lib asuscert.res
+cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\rammap.c src\loader\ntkrnldata.c src\loader\probe.c src\loader\physmem_dacl.c src\loader\smbios.c src\loader\asio2_blob.c src\common\sha256.c /link /SUBSYSTEM:CONSOLE /OUT:out\loader.exe advapi32.lib psapi.lib asuscert.res
 if errorlevel 1 (echo LOADER_BUILD_FAIL & exit /b 1)
 
 del /q *.obj 2>nul

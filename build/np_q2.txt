@@ -1,0 +1,11 @@
+.symfix
+.reload nt
+r @$t0 = ffffbd01bd0a7080
+.printf /D "NP_EPROC %p\n", @$t0
+.printf /D "DTB28 %p\n", poi(@$t0+0x28)
+.printf /D "USERDTB158 %p\n", poi(@$t0+0x158)
+.printf /D "PID %x\n", poi(@$t0+0x1d0)
+.printf /D "NAME %ma\n", @$t0+0x338
+.printf /D "EXIT/FLAGS %p\n", poi(@$t0+0x508)
+!dq 77d7a8000 L14
+q

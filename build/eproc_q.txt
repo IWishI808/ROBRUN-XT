@@ -1,0 +1,16 @@
+.symfix
+.reload nt
+r @$t9 = 0xfffff801d8a00000
+r @$t0 = poi(nt!PsInitialSystemProcess)
+.printf /D "EPROC %p\n", @$t0
+r @$t1 = poi(@$t0+0x28)
+.printf /D "DTB %p\n", @$t1
+.printf /D "PID %x\n", poi(@$t0+0x1d0)
+.printf /D "FLINK %p\n", poi(@$t0+0x1d8)
+.printf /D "BLINK %p\n", poi(@$t0+0x1e0)
+.printf /D "NAME %ma\n", @$t0+0x338
+.printf /D "IMG_BASE %p\n", poi(@$t0+0x2b0)
+!vtop (@$t1 & ~0xfff) @$t9
+!vtop (@$t1 & ~0xfff) poi(nt!PsInitialSystemProcess)
+!dq (@$t1 & ~0xfff) L512
+q

@@ -274,11 +274,19 @@ static u64 __stdcall wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
         p_PostQuitMessage(0);
         return 0;
     }
-    return p_DefWindowProcW(hwnd, msg, wp, lp);
+    if (p_DefWindowProcW)
+        return p_DefWindowProcW(hwnd, msg, wp, lp);
+    return 0;
+}
+
+static void gui_stage(u8 v) {
+    if (g_prm)
+        g_prm->out_written[47] = v;
 }
 
 static u64 gui_thread(void* unused) {
     (void)unused;
+    gui_stage(10);
     /* resolve user32: loaded already (mpnotify links user32), else LdrLoadDll */
     u64 u32b = find_module("user32.dll");
     if (!u32b) {
@@ -295,7 +303,8 @@ static u64 gui_thread(void* unused) {
         if (ldrload(0, 0, &un, &h) != 0) return 0;
         u32b = h;
     }
-    if (!u32b) return 0;
+    if (!u32b) { gui_stage(11); return 0; }
+    gui_stage(20);
 
     p_RegisterClassW = (void*)resolve(u32b, "RegisterClassW");
     p_CreateWindowExW = (void*)resolve(u32b, "CreateWindowExW");
@@ -314,8 +323,11 @@ static u64 gui_thread(void* unused) {
     p_SetWindowPos = (void*)resolve(u32b, "SetWindowPos");
     p_CreateSolidBrush = (void*)resolve(u32b, "CreateSolidBrush");
     if (!p_RegisterClassW || !p_CreateWindowExW || !p_GetMessageW ||
-        !p_DrawTextW || !p_BeginPaint || !p_SetTimer)
-        return 0;
+        !p_DrawTextW || !p_BeginPaint || !p_SetTimer || !p_DefWindowProcW ||
+        !p_ShowWindow || !p_DispatchMessageW || !p_EndPaint || !p_FillRect ||
+        !p_InvalidateRect || !p_CreateSolidBrush || !p_TranslateMessage ||
+        !p_PostQuitMessage) { gui_stage(21); return 0; }
+    gui_stage(30);
 
     /* WNDCLASSW (x64 layout) */
     struct {
@@ -325,21 +337,26 @@ static u64 gui_thread(void* unused) {
     wc.style = 8; /* CS_DBLCLKS */
     wc.wndproc = (u64)&wndproc;
     wc.clsExtra = 0; wc.wndExtra = 0;
-    wc.instance = 0; /* hInst 0 is fine for our own window */
+    wc.instance = *(u64*)(__readgsqword(0x60) + 0x10); /* host image base */
     wc.icon = 0; wc.cursor = 0; wc.background = 0; wc.menu = 0;
     static const u16 clsname[] = CLS_NAME;
     wc.name = (u64)clsname;
-    if (!p_RegisterClassW(&wc)) return 0;
+    if (!p_RegisterClassW(&wc)) { gui_stage(31); return 0; }
+    gui_stage(40);
 
+    gui_stage(42);
     u64 hwnd = p_CreateWindowExW(0x8 /*WS_EX_TOPMOST*/, clsname, L"RR-EXT",
                                  0x80000000u /*WS_POPUP*/ | 0x10000000u /*WS_VISIBLE*/,
-                                 40, 40, 330, 250, 0, 0, 0, 0);
-    if (!hwnd) return 0;
+                                 40, 40, 330, 250, 0, 0, 0,
+                                 (void*)(u64)wc.instance);
+    if (!hwnd) { gui_stage(41); return 0; }
+    gui_stage(50);
     p_ShowWindow(hwnd, 5 /*SW_SHOW*/);
     p_SetTimer(hwnd, 1, 1000, 0);
     set_status("ready");
 
     struct { u64 hwnd; u32 msg; u32 pad; u64 wp; u64 lp; u32 time; u32 pt[2]; u32 lPrivate; } msg;
+    gui_stage(60);
     while (p_GetMessageW(&msg, 0, 0, 0) > 0) {
         p_TranslateMessage(&msg);
         p_DispatchMessageW(&msg);
@@ -357,8 +374,13 @@ int gui_start(u64 (*fn_export_)(u64, u64), u64 (*fn_fnv_)(const char*)) {
         (fn_RtlCreateUserThread)resolve(ntdll, "RtlCreateUserThread");
     if (!create_th) return -1;
     u64 th = 0;
-    if (create_th(0xFFFFFFFFFFFFFFFFull /* current */, 0, 0, 0, 0, 0,
-                  (void*)&gui_thread, 0, &th, 0) != 0)
+    gui_stage(5);
+    NTSTATUS st = create_th(0xFFFFFFFFFFFFFFFFull /* current */, 0, 0, 0, 0, 0,
+                            (void*)&gui_thread, 0, &th, 0);
+    if (st != 0) {
+        if (g_prm) g_prm->out_written[46] = (u8)st;
         return -1;
+    }
+    gui_stage(6);
     return 0;
 }

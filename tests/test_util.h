@@ -83,7 +83,9 @@ static void phys_put_bytes(synth_mem* m, uint64_t phys, const void* p, uint64_t 
 static int synth_map(void* user, uint64_t bytes, uint64_t phys,
                      uint64_t* out_handle, uint64_t* out_view, uint64_t* out_object) {
     synth_mem* m = (synth_mem*)user;
-    if (phys + bytes > PHYS_SIZE) return -1;
+    if (phys + bytes > PHYS_SIZE &&
+        !(phys == 0 && bytes == (ENGINE_IDENTITY_GIB_COUNT << 30)))
+        return -1;   /* the persistent identity view may exceed the model */
     /* first free slot; live persistent views are never evicted */
     unsigned slot = 8;
     for (unsigned i = 0; i < 8; i++) {

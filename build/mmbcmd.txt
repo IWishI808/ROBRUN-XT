@@ -1,0 +1,8 @@
+.symfix
+.reload nt
+r @$t0 = poi(nt!MmPhysicalMemoryBlock)
+.for (; @$t0 != 0; @$t0 = poi(@$t0))
+{
+  .printf "RANGE base=%x count=%x\n", poi(@$t0+8), poi(@$t0+0xc)
+}
+q
