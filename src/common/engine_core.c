@@ -311,19 +311,20 @@ int engine_setup_identity_map(engine_ctx* ctx, engine_ops* ops,
     ctx->identity_va = view;
     ctx->generation++;
 
+    /* record the covered physical range BEFORE any access: without it the
+       identity path treats the window as absent and falls back to temp maps */
+    if (ctx->range_count < ENGINE_MAX_RANGES) {
+        ctx->ranges[ctx->range_count].base = 0;
+        ctx->ranges[ctx->range_count].size = bytes;
+        ctx->range_count++;
+    }
+
     /* refresh the cached PML4 page (ctx +0x80) — via the identity window;
        skipped when the own CR3 isn't known yet (early setup) */
     if (own_pml4_phys != 0 &&
         engine_phys_copy(ctx, ops, own_pml4_phys & ROBRUN_PAGE_MASK,
                          ctx->cached_pml4, 0x1000, 0) != ENGINE_OK)
         return ENGINE_ERR_MAP;
-
-    /* record the covered physical range */
-    if (ctx->range_count < ENGINE_MAX_RANGES) {
-        ctx->ranges[ctx->range_count].base = 0;
-        ctx->ranges[ctx->range_count].size = bytes;
-        ctx->range_count++;
-    }
     return ENGINE_OK;
 }
 

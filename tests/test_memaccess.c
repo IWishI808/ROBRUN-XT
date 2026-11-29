@@ -86,7 +86,7 @@ int main(void) {
     unsigned unmaps_before7 = m.unmap_calls;
     {
         engine_ctx sctx; engine_ctx_init(&sctx);
-        CHECK(engine_setup_identity_map(&sctx, &ops, PML4_PHYS) == ENGINE_OK);
+        CHECK(engine_setup_identity_map(&sctx, &ops, PML4_PHYS, 0) == ENGINE_OK);  /* 0 = default 256 GiB */
         CHECK(sctx.identity_va ==
               (0x200000000000ull + 0x100000ull));   /* model slot-0 base @ PA 0 */
         CHECK(m.map_calls == maps_before + 1);    /* exactly one map, no unmap */
