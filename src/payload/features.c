@@ -24,6 +24,7 @@ int g_loot_on = 1;
 int g_esp_ready = 0;           /* world chain resolved at least once */
 
 static engine_cache f_cache;
+static int f_cache_ready;
 void feat_tick(void);
 
 int _fltused = 1;   /* signal float usage to the linker (no CRT) */
@@ -790,9 +791,10 @@ static u64 feat_thread(void* unused) {
 /* ---------- public tick (called from the menu timer) ---------- */
 void feat_tick(void) {
     if (!g_tgt_cr3 || !g_prm) return;
-    engine_cache_init(&f_cache);
-    f_cache.cr3 = g_tgt_cr3;
-    f_cache.generation = g_ctx.generation;
+    if (!f_cache_ready) {
+        engine_cache_init(&f_cache);
+        f_cache_ready = 1;
+    }
 
     static u32 tick;
     tick++;

@@ -91,7 +91,7 @@ int main(void) {
     /* ---- 9. Cached walk (sub_180058F58 semantics) ---- */
     {
         engine_ctx c2; engine_ctx_init(&c2);
-        c2.pml4_base2 = synth_cr3_a_masked();     /* own CR3: relaxed check */
+        c2.pml4_base2 = synth_cr3_a_masked();     /* selected CR3: relaxed check */
         for (unsigned i = 0; i < 512; i++)
             c2.cached_pml4[i] = phys_get64(&m, PML4_PHYS + 8 * i);
         engine_cache cache; engine_cache_init(&cache);

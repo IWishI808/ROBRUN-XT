@@ -156,6 +156,7 @@ static void synth_seed_identity(synth_mem* m, engine_ctx* ctx) {
     m->views[0].bytes     = PHYS_SIZE;
     m->views[0].live      = 1;
     ctx->identity_va      = IDENTITY_VA;
+    ctx->identity_size    = PHYS_SIZE;
     ctx->phys_upper       = PHYS_SIZE;
     ctx->ranges[0].base   = 0;
     ctx->ranges[0].size   = ENGINE_IDENTITY_GIB_COUNT << 30;

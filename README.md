@@ -12,28 +12,28 @@ the 2026-11-25/26 analysis (see
    ringxdownloads.com), manual-start kernel service `Asusgio2`, device
    `\Device\Asusgio2` / `\\.\Asusgio2`.
 2. **Signed host** — `C:\Windows\System32\mpnotify.exe` created suspended
-   (parent spoofed to Explorer). The loader patches the on-disk host with an
-   `ASUSCERT` RCDATA resource — required by the driver's IRP_MJ_CREATE caller
-   gate (AES-128-ECB, key `AA7E151628AED2A6ABF7158809CF4F3C`, timestamp within
-   2 h of the PE TimeDateStamp; original kept as `mpnotify.exe.orig`).
+   (parent spoofed to Explorer), without modifying the Microsoft image. The
+   loader carries the `ASUSCERT` resource required by AsIO2's caller gate,
+   opens the device itself, and duplicates the handle into the host.
 3. **Pathless payload** — a freestanding PE32+ image manually mapped at the
    preferred base `0x180000000` (MEM_PRIVATE / RWX, outside the PEB module
-   list), thread started via `NtCreateThreadEx`. The payload resolves ntdll
-   exports by FNV-1a name hash through the host PEB (loader passes the PEB
-   address).
+   list), with its PE header pages decommitted. The thread starts via
+   `NtCreateThreadEx`; the payload resolves ntdll exports by FNV-1a name hash
+   through the host PEB (loader passes the PEB address).
 4. **Payload behavior (ARTIC replica)** —
    - single-instance mutex `Local\IgniteRobRunPhysicalMap` (collision = 183
      already-running handling);
-   - opens `\??\Asusgio2` with the buffered 40-byte protocol;
-   - bootstraps kernel state with physical reads: scan for the System
-     EPROCESS ('Proc' pool tag, pid 4, DTB self-map), walk
-     `ActiveProcessLinks` for the host (by PID) and the target (by name),
-     record target EPROCESS/image base/CR3 like the recovered global record;
+   - uses the duplicated `\??\Asusgio2` handle with the buffered 40-byte protocol,
+     then closes it after the page-table window is ready;
+   - bootstraps kernel state with physical reads: discover the System CR3 in
+     the low stub `[0, 0x90000)`, validate `PsInitialSystemProcess` and the
+     System DTB, then walk `ActiveProcessLinks` for host and target without a
+     marker, recording EPROCESS/image base/CR3 like the recovered global record;
    - installs a 1:1 physical identity window into its own page tables (free
-     PML4 slot ← `0x17`, 256 PDPTEs `(j<<30)|0x87` at physical `0x17000`);
-   - after that, physical memory access costs **zero IOCTLs** (direct
-     dereference through the identity VA), with the temporary
-     `map → copy → unmap` cycle only for bootstrap.
+     PML4 slot ← `0x17`, 256 PDPTEs `(j<<30)|0x87` at physical `0x0`);
+   - after that, physical memory access costs **zero IOCTLs** through direct
+     WB dereference; temporary `map → copy → unmap` cycles are used only during
+     bootstrap, and the bootstrap section view is unmapped before the GUI starts.
 5. **Engine core** (portable, `src/common/engine_core.c`) — exact replica of
    the recovered routines: 4-level walk `sub_180055070` (8-byte physical PTE
    reads, 1 GiB/2 MiB pages, mask `0xFFFFFFFFFF000`, CR3 mask), temporary
@@ -48,9 +48,9 @@ the 2026-11-25/26 analysis (see
 - `src/common/` — protocol header (wire layout asserted), engine core,
   SHA-256 (driver verification), params contract.
 - `src/payload/` — the mapped payload (CRT-free, no imports).
-- `src/loader/` — orchestration: driver deploy/service, ASUSCERT host patch,
-  suspended host creation with Explorer parent, manual mapper, params, poll,
-  verification, crash dump.
+- `src/loader/` — orchestration: driver deploy/service, loader ASUSCERT and
+  device-handle duplication, suspended host creation with Explorer parent,
+  manual mapper, params, poll, verification, crash dump.
 - `tests/` — host-side suite (synthetic 8 GiB physical model):
   - `test_pagewalk.c` — walk semantics, large pages, not-present, masks,
     cached-path rules, generation invalidation;
@@ -65,10 +65,13 @@ Run: `cc -std=c11 -Isrc/common -o build/test_X tests/test_X.c src/common/engine_
 
 - Build (Windows, VS 2020+): `cmd /c build\build.cmd` → `out\loader.exe`,
   `out\payload.bin`.
-- Run: `loader.exe [--target name.exe] [--no-write] [--keep]`.
-  Default smoke target: `notepad.exe` (marker buffer planted by the loader
-  with ordinary APIs as validation ground truth; the payload reads it via the
-  physical engine and writes a tick pattern back).
+- Run: `loader.exe [--target name.exe] [--marker] [--no-write] [--keep]`.
+  Discovery defaults to physical EPROCESS/PEB/image validation with no target
+  handle or marker operations. `--marker` opts into the benign notepad smoke
+  test (marker allocation, physical read, and tick write); `--no-write` keeps
+  only the read check. Marker setup failure falls back to physical-only mode.
+  Once the payload starts, mpnotify is always left alive: terminating a process
+  with an Mm-untracked raw PML4E can bugcheck during address-space teardown.
 
 ## Current status
 

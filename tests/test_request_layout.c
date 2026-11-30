@@ -9,6 +9,7 @@
  *   seq   1 : map 65536 bytes at physical 0x0      -> view 0x1923CAA0000
  */
 #include "test_util.h"
+#include "../src/common/params.h"
 
 int main(void) {
     /* 1. Size and field offsets (also enforced by _Static_assert in the header) */
@@ -18,6 +19,8 @@ int main(void) {
     CHECK(offsetof(asio2_map_req, handle) == 0x10);
     CHECK(offsetof(asio2_map_req, view)   == 0x18);
     CHECK(offsetof(asio2_map_req, object) == 0x20);
+    CHECK(offsetof(robrun_params, device_handle) == 20);
+    CHECK(offsetof(robrun_params, marker_va) == 24);
 
     /* 2. Serialize the captured seq 3679 map request */
     asio2_map_req r;

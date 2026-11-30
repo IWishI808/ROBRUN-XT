@@ -6,7 +6,8 @@
  *   - pre-identity: cached page-table-page walk (4096-byte temp reads)
  *     + temporary map -> copy -> unmap cycle (40-byte protocol),
  *   - identity-window fast path (ctx+0x18) -> zero IOCTLs once installed,
- *   - foreign CR3 falls back to the fresh 8-byte-entry walk,
+ *   - copies outside the identity window fall back to temporary mappings,
+ *   - CR3 changes invalidate the cached walk's page-table pages,
  *   - identity-map setup (init replica) writes PML4E 0x17 + 256 PDPTEs.
  */
 #include "test_util.h"
@@ -67,19 +68,20 @@ int main(void) {
     CHECK(val == phys_get64(&m, FRAME_A + 0x124));
     CHECK(m.map_calls == maps_before + 1);     /* only the data copy maps */
 
-    /* different CR3 falls back to the fresh walk (4 x 8-byte reads + copy) */
+    /* different CR3 switches the cached walk (four table pages + copy) */
+    phys_put64(&m, PML42_PHYS + 8 * B_PML4, PDPT2_PHYS | 5);
     phys_put_bytes(&m, FRAME_C + 0x124, scratch, 8);
     CHECK(engine_mem_access(&ctx, &ops, &cache, synth_cr3_b(), VA_B(0x124),
                             &val, 8, 0) == ENGINE_OK);
     CHECK(val == phys_get64(&m, FRAME_C + 0x124));
     CHECK(m.map_calls == maps_before + 6);
 
-    /* ---- 6. 2 MiB large-page access (PD page already cached) ---- */
+    /* ---- 6. Switching back reloads A's PDPT/PD for a 2 MiB access ---- */
     phys_put_bytes(&m, LP2M_PHYS + 0x1FF0, scratch, 8);
     memset(out, 0, sizeof(out));
     CHECK(engine_mem_access(&ctx, &ops, &cache, cr3, VA_A_2M(0x1FF0), out, 8, 0) == ENGINE_OK);
     CHECK(memcmp(out, m.mem + LP2M_PHYS + 0x1FF0, 8) == 0);
-    CHECK(m.map_calls == maps_before + 7);
+    CHECK(m.map_calls == maps_before + 9);
 
     /* ---- 7. Identity-map setup: one persistent 256 GiB view @ PA 0 ---- */
     maps_before = m.map_calls;
@@ -134,7 +136,7 @@ int main(void) {
         CHECK(memcmp(out + 16, m.mem + FRAME_B + 0x10, 8) == 0);
         CHECK(m.map_calls == maps_before && m.unmap_calls == unmaps_before);
 
-        /* foreign CR3 through the fresh walk — still zero IOCTLs */
+        /* CR3 switch through the cached walk — still zero IOCTLs */
         CHECK(engine_mem_access(&ictx, &ops, &icache, synth_cr3_b(),
                                 VA_B(0x124), &val, 8, 0) == ENGINE_OK);
         CHECK(val == phys_get64(&m, FRAME_C + 0x124));
@@ -145,6 +147,85 @@ int main(void) {
         CHECK(engine_mem_access(&ictx, &ops, &icache, synth_cr3_a_masked(),
                                 VA_A_1G(0), &junk, 8, 0) == ENGINE_OK);
         CHECK(junk == phys_get64(&m, LP1G_PHYS));
+    }
+
+    /* ---- 9. Full RAM ranges must not enlarge a capped identity window ---- */
+    {
+        const uint64_t view_bytes = 0x200000;
+        engine_ctx cctx; engine_ctx_init(&cctx);
+        CHECK(engine_setup_identity_map(&cctx, &ops, 0, view_bytes) == ENGINE_OK);
+        CHECK(cctx.identity_size == view_bytes);
+
+        cctx.phys_upper = PHYS_SIZE;
+        cctx.ranges[0].base = 0;
+        cctx.ranges[0].size = PHYS_SIZE;
+        cctx.range_count = 1;
+
+        phys_put_bytes(&m, FRAME_C + 0x300, scratch, 64);
+        phys_put_bytes(&m, view_bytes - 4, scratch, 8);
+        maps_before = m.map_calls;
+        unsigned unmaps_before = m.unmap_calls;
+
+        memset(out, 0, sizeof(out));
+        CHECK(engine_phys_copy(&cctx, &ops, FRAME_C + 0x300, out, 64, 0) == ENGINE_OK);
+        CHECK(memcmp(out, scratch, 64) == 0);
+
+        CHECK(engine_phys_copy(&cctx, &ops, FRAME_C + 0x340, &wval, 8, 1) == ENGINE_OK);
+        CHECK(phys_get64(&m, FRAME_C + 0x340) == wval);
+
+        val = 0;
+        CHECK(engine_phys_copy(&cctx, &ops, view_bytes - 4, &val, 8, 0) == ENGINE_OK);
+        CHECK(val == phys_get64(&m, view_bytes - 4));
+
+        CHECK(m.map_calls == maps_before + 3);
+        CHECK(m.unmap_calls == unmaps_before + 3);
+    }
+
+    /* ---- 10. A fresh cache self-initializes and persists across accesses ---- */
+    {
+        engine_cache fresh; engine_cache_init(&fresh);
+        maps_before = m.map_calls;
+        CHECK(engine_mem_access(&ctx, &ops, &fresh, cr3,
+                                VA_A_4K(0, 0x124), &val, 8, 0) == ENGINE_OK);
+        CHECK(val == phys_get64(&m, FRAME_A + 0x124));
+        CHECK(fresh.cr3 == synth_cr3_a_masked());
+        CHECK(fresh.generation == ctx.generation);
+        CHECK(fresh.have_pdpt && fresh.have_pd && fresh.have_pt);
+        CHECK(m.map_calls == maps_before + 4); /* PDPT, PD, PT, data */
+
+        maps_before = m.map_calls;
+        CHECK(engine_mem_access(&ctx, &ops, &fresh, cr3,
+                                VA_A_4K(0, 0x124), &val, 8, 0) == ENGINE_OK);
+        CHECK(val == phys_get64(&m, FRAME_A + 0x124));
+        CHECK(m.map_calls == maps_before + 1); /* cached tables: data only */
+    }
+
+    /* ---- 11. ARTIC page-table identity map needs no persistent section ---- */
+    {
+        engine_ctx dctx; engine_ctx_init(&dctx);
+        maps_before = m.map_calls;
+        unsigned unmaps_before = m.unmap_calls;
+        CHECK(engine_install_identity_page_map(&dctx, &ops, PML4_PHYS) == ENGINE_OK);
+        CHECK(dctx.identity_va == (1ull << 39));
+        CHECK(dctx.identity_size == (ENGINE_IDENTITY_GIB_COUNT << 30));
+        CHECK(dctx.identity_handle == 0 && dctx.identity_object == 0);
+        CHECK(phys_get64(&m, PML4_PHYS + 8) == ENGINE_IDENTITY_PML4E);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS) ==
+              ENGINE_IDENTITY_PDPTE_FLAGS);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 255 * 8) ==
+              ((255ull << 30) | ENGINE_IDENTITY_PDPTE_FLAGS));
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 256 * 8) == 0);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 511 * 8) == 0);
+        CHECK(m.map_calls == maps_before + 2);
+        CHECK(m.unmap_calls == unmaps_before + 2);
+
+        m.views[0].view_base = dctx.identity_va;
+        m.views[0].phys = 0;
+        m.views[0].bytes = dctx.identity_size;
+        m.views[0].live = 1;
+        CHECK(engine_phys_copy(&dctx, &ops, FRAME_A + 0x124, &val, 8, 0) == ENGINE_OK);
+        CHECK(val == phys_get64(&m, FRAME_A + 0x124));
+        CHECK(m.map_calls == maps_before + 2);
     }
 
     TEST_RESULT();

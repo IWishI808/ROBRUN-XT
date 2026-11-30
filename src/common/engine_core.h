@@ -14,7 +14,7 @@
  *   sub_1800593E0  high-level wrapper: split at 4 KiB, translate via cache,
  *                  range checks against ctx upper bound + mapped-range vector
  *   init (0x1800551E8-family)  identity-map setup: free PML4 slot <- 0x17
- *                  (PFN 0x17000), 256 PDPTEs (j<<30)|0x87 at phys 0x17000
+ *                  (PDPT at physical 0), 256 PDPTEs (j<<30)|0x87 at phys 0
  *
  * Context layout mirrors the recovered offsets:
  *   +0x10 section handle   +0x18 identity view VA     +0x20 PML4 base (walker)
@@ -61,10 +61,10 @@ typedef struct engine_ops {
 typedef struct engine_ctx {
     uint64_t handle;            /* +0x10 last section handle */
     uint64_t identity_va;       /* +0x18 1:1 physical window base (0 = none) */
-    uint64_t identity_handle;   /* persistent window: section handle */
-    uint64_t identity_object;   /* persistent window: section object */
+    uint64_t identity_handle;   /* bootstrap section handle (0 for page map) */
+    uint64_t identity_object;   /* bootstrap section object (0 for page map) */
     uint64_t pml4_base;         /* +0x20 walker CR3 (default request CR3) */
-    uint64_t pml4_base2;        /* +0x28 second PML4 base (own CR3 / setup) */
+    uint64_t pml4_base2;        /* +0x28 CR3 owning cached_pml4 (current target) */
     uint64_t phys_upper;        /* +0x48 physical memory upper bound */
     uint64_t device;            /* +0x58 \\.\Asusgio2 handle (-1 sentinel) */
     struct {                    /* +0x68 mapped (base,size) physical ranges */
@@ -74,6 +74,7 @@ typedef struct engine_ctx {
     uint64_t cached_pml4[512];  /* +0x80 cached PML4 entries */
     uint32_t lock;              /* +0x1080 */
     uint32_t generation;        /* +0x1088 */
+    uint64_t identity_size;     /* actual byte count mapped at identity_va */
 } engine_ctx;
 
 /* Translation cache selector — the payload caches page-table pages keyed by
@@ -110,25 +111,29 @@ int engine_walk_cached(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
                        uint64_t cr3, uint64_t va, uint64_t* pa_out);
 
 /* sub_180053D18 replica: copy `len` bytes at physical `phys` through the
-   identity window when installed, otherwise a temporary map/copy/unmap. */
+   identity window when the full copy fits, otherwise a temporary map/copy/unmap. */
 int engine_phys_copy(engine_ctx* ctx, engine_ops* ops, uint64_t phys,
                      void* buf, uint64_t len, int write);
 
 /* sub_1800593E0 replica: split at 4 KiB boundaries, translate each page,
-   copy through the physical path. cache may be NULL (fresh walks). */
+   copy through the physical path. A non-NULL cache is initialized and
+   invalidated by the cached walk on CR3/generation changes; NULL uses fresh walks. */
 int engine_mem_access(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
                       uint64_t cr3, uint64_t va,
                       void* buf, uint64_t len, int write);
 
 /* Identity-map setup (init replica): read the PML4 at `own_pml4_phys`,
    pick the first free slot, write PML4E 0x17 there and 256 PDPTEs
-   (j<<30)|0x87 at physical 0x17000, then record the window VA. */
-#define ENGINE_IDENTITY_PDPT_PHYS 0x17000ull
-#define ENGINE_IDENTITY_PML4E     0x17017ull /* PFN 0x17 (phys 0x17000) | P|RW|US|A */
+   (j<<30)|0x87 at physical 0, then record the window VA. */
+#define ENGINE_IDENTITY_PDPT_PHYS 0x0ull
+#define ENGINE_IDENTITY_PML4E     0x17ull /* PDPT at physical 0 | P|RW|US|A */
 #define ENGINE_IDENTITY_PDPTE_FLAGS 0x87ull
 #define ENGINE_IDENTITY_GIB_COUNT 256ull
 int engine_setup_identity_map(engine_ctx* ctx, engine_ops* ops,
                               uint64_t own_pml4_phys, uint64_t bytes);
+/* Replace the bootstrap view with ARTIC's VAD-free 1 GiB-page mapping. */
+int engine_install_identity_page_map(engine_ctx* ctx, engine_ops* ops,
+                                     uint64_t own_pml4_phys);
 
 /* Simple spinlock replica for the ctx lock at +0x1080 (single-thread tests
    always succeed; the Windows payload uses InterlockedCompareExchange). */

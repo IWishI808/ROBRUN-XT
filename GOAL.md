@@ -5,9 +5,8 @@
 1. **loader.exe** (admin, on ring1-amd):
    - deploys `AsIO2.sys` (SHA-256 a7860e11…) and starts the manual-start service `Asusgio2`
      → **the driver is running BEFORE mpnotify exists**.
-   - patches `C:\Windows\System32\mpnotify.exe` with the AES-128-ECB `ASUSCERT`
-     RCDATA resource (backup `.orig`) so the driver's IRP_MJ_CREATE caller gate
-     accepts our host (backup/restore handled).
+   - carries the AES-128-ECB `ASUSCERT` resource itself, opens AsIO2, and
+     duplicates the device handle into mpnotify; System32 stays unmodified.
    - creates **mpnotify.exe SUSPENDED with Explorer as reported parent**
      (`C:\Windows\System32\mpnotify.exe`, no args — ARTIC-identical).
    - **manually maps RR-EXT.exe into that mpnotify at 0x180000000**
@@ -16,20 +15,21 @@
 
 2. **RR-EXT payload (inside mpnotify — not a new process)**:
    - resolves ntdll from the host PEB by FNV-1a hash, follows forwarded exports.
-   - opens `\\.\Asusgio2`, takes the single-instance mutex
+   - uses the duplicated AsIO2 handle and takes the single-instance mutex
      `Local\IgniteRobRunPhysicalMap`.
-   - maps **one persistent 256 GiB view** of `\Device\PhysicalMemory` (phys 0)
-     = the identity window; every later access is a plain memcpy — zero IOCTLs.
-   - structurally scans RAM for the **System EPROCESS** (pid 4, "System",
-     kernel-VA links at the offsets verified for build 26200.9974), validates
-     the DTB by walking ntoskrnl to its MZ and by requiring the live
-     PsInitialSystemProcess pointer to resolve back to the candidate.
+   - bootstraps through temporary views, then installs **256 GiB of 1 GiB pages**
+     in its own page tables, unmaps the bootstrap view, and closes AsIO2;
+     subsequent physical accesses are plain memcpys with no section handle/VAD.
+   - scans the **low stub `[0, 0x90000)`** for the System CR3, validates the
+     ntoskrnl MZ and requires `PsInitialSystemProcess->DirectoryTableBase` to
+     equal the candidate, then uses the recovered fixed EPROCESS offsets.
    - walks `ActiveProcessLinks` to find the host (by pid) and the target
      (by name) → records EPROCESS / image base / CR3 like ARTIC's global record.
    - reads + writes the target through the CR3 walk (cached page-table pages),
      verifying the planted marker (`ROBRUN_SMOKE_VERIFIED=1`).
    - spawns the **RR-EXT menu window** (owner-drawn cheat menu) with live
      marker read (1 s timer) and READ TEST / WRITE TICK buttons.
+   - remains alive until reboot so Mm never tears down the untracked raw PML4E.
 
 ## Acceptance criteria (definition of "over")
 
