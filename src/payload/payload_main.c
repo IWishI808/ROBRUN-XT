@@ -97,15 +97,6 @@ static void* mem_copy(void* d, const void* s, u64 n) {
     __movsb((unsigned char*)d, (const unsigned char*)s, n);
     return d;
 }
-/* the compiler may emit calls to memcpy for structure copies */
-void* memcpy(void* d, const void* s, unsigned long long n) {
-    __movsb((unsigned char*)d, (const unsigned char*)s, n);
-    return d;
-}
-void* memset(void* d, int c, unsigned long long n) {
-    __stosb((unsigned char*)d, (unsigned char)c, n);
-    return d;
-}
 static int mem_cmp(const void* a, const void* b, u64 n) {
     const u8* x = (const u8*)a; const u8* y = (const u8*)b;
     while (n--) { if (*x != *y) return (int)*x - (int)*y; x++; y++; }
@@ -1719,9 +1710,16 @@ int rr_write(u64 cr3, u64 va, const void* buf, u64 len) {
 #include "gui.c"
 #include "features.c"
 
+extern int __isa_available_init(void);
+extern char __vcrt_initialize(void);
+extern char __acrt_initialize(void);
+
 /* thread entry — the params block lives in the .params section, filled by
    the loader before the thread starts */
 void PayloadEntry(void* unused) {
+    __isa_available_init();
+    __vcrt_initialize();
+    __acrt_initialize();
     (void)unused;
     g_prm = &g_params_block;
     robrun_params* prm = (robrun_params*)&g_params_block;
