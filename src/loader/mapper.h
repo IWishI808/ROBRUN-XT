@@ -14,7 +14,8 @@ typedef struct robrun_mapped_image {
 
 /* Map a PE image into `host` at the preferred base (0x180000000 for our
    payload), pathless: no file path association, no PEB registration.
-   Applies relocations when the remote base differs from the preferred base.
+   Applies relocations when the remote base differs from the preferred base,
+   and resolves the static SDL/CRT payload's Win32 import table.
    Returns 0 on success. */
 int robrun_manual_map(HANDLE host, const wchar_t* image_path,
                       robrun_mapped_image* out);

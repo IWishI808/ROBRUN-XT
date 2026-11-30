@@ -12,25 +12,29 @@ the 2026-11-25/26 analysis (see
    ringxdownloads.com), manual-start kernel service `Asusgio2`, device
    `\Device\Asusgio2` / `\\.\Asusgio2`.
 2. **Signed host** — `C:\Windows\System32\mpnotify.exe` created suspended
-   (parent spoofed to Explorer), without modifying the Microsoft image. The
-   loader carries the `ASUSCERT` resource required by AsIO2's caller gate,
-   opens the device itself, and duplicates the handle into the host.
-3. **Pathless payload** — a freestanding PE32+ image manually mapped at the
-   preferred base `0x180000000` (MEM_PRIVATE / RWX, outside the PEB module
-   list), with its PE header pages decommitted. The thread starts via
-   `NtCreateThreadEx`; the payload resolves ntdll exports by FNV-1a name hash
-   through the host PEB (loader passes the PEB address).
+   (parent spoofed to Explorer). Its image carries the `ASUSCERT` resource
+   required by AsIO2's caller gate, and the payload opens the device directly
+   from inside mpnotify.
+3. **Pathless payload** — a statically linked SDL2/CRT PE32+ image manually
+   mapped at `0x180000000` (MEM_PRIVATE / RWX, outside the PEB module list),
+   with its PE header pages decommitted. A single fullscreen `Menu`/`SDL_app`
+   window handles menu controls and ESP rendering. The thread starts via
+   `NtCreateThreadEx`; ntdll exports are resolved by FNV-1a name hash through
+   the host PEB.
 4. **Payload behavior (ARTIC replica)** —
    - single-instance mutex `Local\IgniteRobRunPhysicalMap` (collision = 183
      already-running handling);
-   - uses the duplicated `\??\Asusgio2` handle with the buffered 40-byte protocol,
+   - opens `\??\Asusgio2` directly with the buffered 40-byte protocol,
      then closes it after the page-table window is ready;
+   - resolves ntoskrnl through `SystemModuleInformation` and parses
+     `PsInitialSystemProcess` from its export table inside mpnotify;
    - bootstraps kernel state with physical reads: discover the System CR3 in
      the low stub `[0, 0x90000)`, validate `PsInitialSystemProcess` and the
      System DTB, then walk `ActiveProcessLinks` for host and target without a
      marker, recording EPROCESS/image base/CR3 like the recovered global record;
-   - installs a 1:1 physical identity window into its own page tables (free
-     PML4 slot ← `0x17`, 256 PDPTEs `(j<<30)|0x87` at physical `0x0`);
+   - installs a 1:1 physical identity window into its own page tables using
+     ARTIC's randomized free PML4 slot and starting PDPT index, with PML4E
+     `0x17` and contiguous 1 GiB pages from physical `0x0`;
    - after that, physical memory access costs **zero IOCTLs** through direct
      WB dereference; temporary `map → copy → unmap` cycles are used only during
      bootstrap, and the bootstrap section view is unmapped before the GUI starts.
@@ -47,10 +51,11 @@ the 2026-11-25/26 analysis (see
 
 - `src/common/` — protocol header (wire layout asserted), engine core,
   SHA-256 (driver verification), params contract.
-- `src/payload/` — the mapped payload (CRT-free, no imports).
-- `src/loader/` — orchestration: driver deploy/service, loader ASUSCERT and
-  device-handle duplication, suspended host creation with Explorer parent,
-  manual mapper, params, poll, verification, crash dump.
+- `src/payload/` — the mapped payload with static SDL2/MSVC runtime and a
+  single fullscreen `Menu`/`SDL_app` window for menu and ESP rendering.
+- `src/loader/` — orchestration: driver deploy/service, host ASUSCERT setup,
+  suspended host creation with Explorer parent, manual mapper, params, poll,
+  verification, crash dump.
 - `tests/` — host-side suite (synthetic 8 GiB physical model):
   - `test_pagewalk.c` — walk semantics, large pages, not-present, masks,
     cached-path rules, generation invalidation;
@@ -91,4 +96,5 @@ Run: `cc -std=c11 -Isrc/common -o build/test_X tests/test_X.c src/common/engine_
 - Translation cache is a ctx-level page-table-page cache (single, lock
   guarded) instead of ARTIC's TLS block; observable IOCTL behavior is
   equivalent.
-- The payload carries no import table by design; the loader processes none.
+- SDL2 and the MSVC runtime are statically linked; the manual mapper resolves
+  the resulting Win32 import table before decommitting the PE header pages.

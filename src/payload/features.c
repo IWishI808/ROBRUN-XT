@@ -579,66 +579,31 @@ static void f_collect_loot(void) {
     f_walk_dict(f_r8(s_world_ent + 0xB8), f_add_panel, 0, 4096);
 }
 
-/* ---------- overlay window ---------- */
-static u64  f_ov_hwnd;
+/* ---------- shared SDL overlay drawing ---------- */
 static int  f_ov_w, f_ov_h;
 
-typedef int  (__stdcall *fn_GetSystemMetrics)(int);
-typedef u64  (__stdcall *fn_SetTimer2)(u64, u64, u32, u64);
-typedef int  (__stdcall *fn_SetLayeredWinAttr)(u64, u32, u8, u32);
-typedef int  (__stdcall *fn_UpdateWindow2)(u64);
-static fn_GetSystemMetrics  f_GetSystemMetrics;
-static fn_SetTimer2         f_SetTimer2;
-static fn_SetLayeredWinAttr f_SetLayeredWinAttr;
-
-#define F_COLORKEY 0x00101010u          /* near-black key for layered window */
+#define F_COLORKEY 0x00101010u
 #define F_RGB(r,g,b) ((u32)((r) | ((g) << 8) | ((b) << 16)))
 
-static struct { u32 c; u64 b; } f_brushes[10];
-static u64 f_brush(u32 color) {
-    for (int i = 0; i < 10; i++)
-        if (f_brushes[i].c == color && f_brushes[i].b) return f_brushes[i].b;
-    for (int i = 0; i < 10; i++) {
-        if (!f_brushes[i].b) {
-            f_brushes[i].c = color;
-            f_brushes[i].b = p_CreateSolidBrush((u64)color);
-            return f_brushes[i].b;
-        }
-    }
-    return 0;
-}
+void menu_fill_rect(int x, int y, int w, int h, u32 color);
+void menu_draw_text(int x, int y, const char* text, u32 color);
+
 static void f_rect(void* hdc, int x, int y, int w, int h, u32 color) {
-    u64 br = f_brush(color);
-    if (!br) return;
-    struct { int l, t, r, b; } rc = { x, y, x + w, y + h };
-    p_FillRect((u64)hdc, &rc, br);
+    (void)hdc;
+    menu_fill_rect(x, y, w, h, color);
 }
 
 static void f_text(void* hdc, int x, int y, const char* s, u32 color) {
-    /* ascii → utf16 */
-    u16 wb[96];
-    int i = 0;
-    while (s[i] && i < 95) { wb[i] = (u16)(u8)s[i]; i++; }
-    wb[i] = 0;
-    struct { int l, t, r, b; } rc = { x, y, x + 320, y + 14 };
-    p_DrawTextW((u64)hdc, wb, -1, &rc, 0);
-    (void)color;
+    (void)hdc;
+    menu_draw_text(x, y, s, color);
 }
 
-static u64 __stdcall f_ov_wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
-    switch (msg) {
-    case 0x0113:                     /* WM_TIMER: tick data, request paint */
-        if (g_prm) g_prm->out_pattern[42] = 1;
-        feat_tick();
-        if (g_prm) g_prm->out_pattern[43]++;
-        if (p_InvalidateRect) p_InvalidateRect(hwnd, 0, 0);
-        return 0;
-    case 0x000F: {                   /* WM_PAINT: draw the current snapshot */
-        static struct { u64 hdc; u64 fErase; long r[4]; u32 restore; u32 inc; u8 pad[16]; } ps;
-        u64 hdc = p_BeginPaint(hwnd, &ps);
-        if (hdc) {
-            f_rect((void*)hdc, 0, 0, f_ov_w, f_ov_h, F_COLORKEY);
-            float sw = (float)f_ov_w, sh = (float)f_ov_h;
+void f_draw_overlay(int width, int height) {
+    f_ov_w = width;
+    f_ov_h = height;
+    void* hdc = 0;
+    f_rect(hdc, 0, 0, f_ov_w, f_ov_h, F_COLORKEY);
+    float sw = (float)f_ov_w, sh = (float)f_ov_h;
 
             if (g_loot_on && s_vp_ok) {
                 for (int i = 0; i < f_loot_count; i++) {
@@ -699,96 +664,9 @@ static u64 __stdcall f_ov_wndproc(u64 hwnd, u32 msg, u64 wp, u64 lp) {
                     f_text((void*)hdc, x1, y1 - 16, buf, col);
                 }
             }
-            p_EndPaint(hwnd, &ps);
-        }
-        return 0;
-    }
-    case 0x0002:                     /* WM_DESTROY */
-        p_PostQuitMessage(0);
-        return 0;
-    }
-    if (p_DefWindowProcW) return p_DefWindowProcW(hwnd, msg, wp, lp);
-    return 0;
 }
 
-static void f_ov_stage(u8 v) { if (g_prm) g_prm->out_pattern[40] = v; }
-
-static u64 feat_thread(void* unused) {
-    (void)unused;
-    f_ov_stage(1);
-    u64 u32b = find_module("user32.dll");
-    if (!u32b) return 0;
-
-    /* resolve our own copies (the menu thread may not have run yet) */
-    if (!p_RegisterClassW) p_RegisterClassW = (void*)resolve(u32b, "RegisterClassW");
-    if (!p_CreateWindowExW) p_CreateWindowExW = (void*)resolve(u32b, "CreateWindowExW");
-    if (!p_DefWindowProcW) p_DefWindowProcW = (void*)resolve(u32b, "DefWindowProcW");
-    if (!p_ShowWindow) p_ShowWindow = (void*)resolve(u32b, "ShowWindow");
-    if (!p_GetMessageW) p_GetMessageW = (int*)resolve(u32b, "GetMessageW");
-    if (!p_TranslateMessage) p_TranslateMessage = (void*)resolve(u32b, "TranslateMessage");
-    if (!p_DispatchMessageW) p_DispatchMessageW = (void*)resolve(u32b, "DispatchMessageW");
-    if (!p_PostQuitMessage) p_PostQuitMessage = (void*)resolve(u32b, "PostQuitMessage");
-    if (!p_BeginPaint) p_BeginPaint = (void*)resolve(u32b, "BeginPaint");
-    if (!p_EndPaint) p_EndPaint = (void*)resolve(u32b, "EndPaint");
-    if (!p_FillRect) p_FillRect = (void*)resolve(u32b, "FillRect");
-    if (!p_DrawTextW) p_DrawTextW = (void*)resolve(u32b, "DrawTextW");
-    if (!p_SetWindowPos) p_SetWindowPos = (void*)resolve(u32b, "SetWindowPos");
-    if (!p_CreateSolidBrush) p_CreateSolidBrush = (void*)resolve(u32b, "CreateSolidBrush");
-
-    f_GetSystemMetrics = (fn_GetSystemMetrics)resolve(u32b, "GetSystemMetrics");
-    f_SetTimer2 = (fn_SetTimer2)resolve(u32b, "SetTimer");
-    f_SetLayeredWinAttr = (fn_SetLayeredWinAttr)resolve(u32b, "SetLayeredWindowAttributes");
-    if (!f_GetSystemMetrics || !f_SetTimer2 || !f_SetLayeredWinAttr ||
-        !p_RegisterClassW || !p_CreateWindowExW || !p_GetMessageW || !p_FillRect)
-        return 0;
-    f_ov_stage(2);
-
-    f_ov_w = f_GetSystemMetrics(0);
-    f_ov_h = f_GetSystemMetrics(1);
-
-    static const u16 clsname[] = L"RREXT_OV";
-    struct {
-        u32 style; u64 wndproc; int clsExtra; int wndExtra; u64 instance;
-        u64 icon; u64 cursor; u64 background; u64 menu; u64 name;
-    } wc;
-    memset(&wc, 0, sizeof(wc));
-    wc.style = 0;
-    wc.wndproc = (u64)&f_ov_wndproc;
-    wc.instance = *(u64*)(__readgsqword(0x60) + 0x10);
-    wc.name = (u64)clsname;
-    if (!p_RegisterClassW(&wc)) { f_ov_stage(3); return 0; }
-    f_ov_stage(30);
-
-    /* WS_EX_TOPMOST|TRANSPARENT(click-through)|TOOLWINDOW|LAYERED|NOACTIVATE */
-    u64 hwnd = p_CreateWindowExW(0x8 | 0x20 | 0x80 | 0x80000 | 0x08000000,
-                                 clsname, L"RR-EXT ESP",
-                                 0x80000000u /*POPUP*/ | 0x10000000u /*VISIBLE*/,
-                                 0, 0, f_ov_w, f_ov_h, 0, 0, wc.instance, 0);
-    if (!hwnd) {
-        f_ov_stage(41);
-        if (g_prm) g_prm->out_pattern[41] = (u8)(resolve(find_module("ntdll.dll"), "RtlGetLastWin32Error") ? *(u32*)((u64)resolve(find_module("ntdll.dll"), "RtlGetLastWin32Error")) : 0);
-        return 0;
-    }
-    f_ov_stage(50);
-    p_SetWindowPos(hwnd, (u64)-1 /*TOPMOST*/, 0, 0, f_ov_w, f_ov_h, 0x0010 | 0x0002);
-    f_SetLayeredWinAttr(hwnd, F_COLORKEY, 0, 1 /*LWA_COLORKEY*/);
-    p_ShowWindow(hwnd, 5);
-    if (!f_SetTimer2(hwnd, 7, 60, 0)) {
-        f_ov_stage(51);
-        return 0;
-    }
-    f_ov_stage(60);
-    f_ov_hwnd = hwnd;
-
-    struct { u64 hwnd; u32 msg; u32 pad; u64 wp; u64 lp; u32 time; u32 pt[2]; u32 lp2; } msg;
-    while (p_GetMessageW(&msg, 0, 0, 0) > 0) {
-        p_TranslateMessage(&msg);
-        p_DispatchMessageW(&msg);
-    }
-    return 0;
-}
-
-/* ---------- public tick (called from the menu timer) ---------- */
+/* ---------- public tick (called from the SDL frame loop) ---------- */
 void feat_tick(void) {
     if (!g_tgt_cr3 || !g_prm) return;
     if (!f_cache_ready) {
@@ -873,16 +751,4 @@ void feat_tick(void) {
     else
         f_actor_count = 0;
     f_collect_loot();
-}
-
-int feat_start(void) {
-    typedef NTSTATUS (*fn_th)(u64, void*, u8, u32, u64, u64, void*, void*, u64*, void*);
-    u64 nt = find_module("ntdll.dll");
-    if (!nt) return -1;
-    fn_th ct = (fn_th)resolve(nt, "RtlCreateUserThread");
-    if (!ct) return -1;
-    u64 th = 0;
-    if (ct((u64)-1, 0, 0, 0, 0, 0, (void*)&feat_thread, 0, &th, 0) != 0)
-        return -1;
-    return 0;
 }

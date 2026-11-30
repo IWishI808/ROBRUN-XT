@@ -22,8 +22,8 @@
 #include <dbghelp.h>
 #include "mapper.h"
 #include "service_util.h"
+#include "mpnotify_patch.h"
 #include "rammap.h"
-#include "ntkrnldata.h"
 #include "probe.h"
 #include "smbios.h"
 #include "../common/params.h"
@@ -57,17 +57,6 @@ static void write_host_dump(HANDLE host, DWORD pid) {
 }
 
 #define MARKER_SIZE 64
-
-static void restore_mpnotify_original(void) {
-    static const wchar_t* path = L"C:\\Windows\\System32\\mpnotify.exe";
-    static const wchar_t* backup = L"C:\\Windows\\System32\\mpnotify.exe.orig";
-    if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES)
-        return;
-    if (CopyFileW(backup, path, FALSE))
-        printf("[host] original mpnotify.exe restored\n");
-    else
-        printf("[host] original restore failed (err=%lu)\n", GetLastError());
-}
 
 static DWORD find_pid_by_name(const wchar_t* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -321,7 +310,12 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
     printf("ROBRUN_DRIVER_OK=1\n");
-    restore_mpnotify_original();
+
+    if (robrun_ensure_mpnotify_asuscert() != 0) {
+        printf("ROBRUN_HOSTPATCH_FAIL=1\n");
+        return 1;
+    }
+    printf("ROBRUN_HOSTPATCH_OK=1\n");
 
     /* 2. target: reuse if running, else start notepad from System32.
        When the target is accessible, keep its pid stable before planting the
@@ -425,28 +419,6 @@ int wmain(int argc, wchar_t** argv) {
         return 1;
     }
 
-    HANDLE host_device = NULL;
-    {
-        HANDLE device = CreateFileW(L"\\\\.\\Asusgio2", GENERIC_READ | GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (device == INVALID_HANDLE_VALUE) {
-            printf("ROBRUN_DEVICE_FAIL=1 (open err=%lu)\n", GetLastError());
-            TerminateProcess(host, 0);
-            return 1;
-        }
-        BOOL duplicated = DuplicateHandle(GetCurrentProcess(), device, host,
-                                          &host_device, 0, FALSE,
-                                          DUPLICATE_SAME_ACCESS);
-        DWORD duplicate_err = GetLastError();
-        CloseHandle(device);
-        if (!duplicated) {
-            printf("ROBRUN_DEVICE_FAIL=1 (duplicate err=%lu)\n", duplicate_err);
-            TerminateProcess(host, 0);
-            return 1;
-        }
-    }
-
     /* 4. pathless manual map at 0x180000000 */
     robrun_mapped_image img;
     if (robrun_manual_map(host, payload_path, &img) != 0) {
@@ -462,7 +434,6 @@ int wmain(int argc, wchar_t** argv) {
     prm.flags = do_write ? ROBRUN_FLAG_WRITE_DEMO : 0;
     prm.host_pid = host_pid;
     prm.target_pid = target_pid;   /* exact match, not just name */
-    prm.device_handle = (uint32_t)(uintptr_t)host_device;
     if (target) {
         PROCESS_BASIC_INFORMATION_MIN pbi;
         memset(&pbi, 0, sizeof(pbi));
@@ -509,15 +480,6 @@ int wmain(int argc, wchar_t** argv) {
             printf("[rammap] using %d firmware RAM ranges, top=0x%llX\n",
                    n, (unsigned long long)prm.ram_upper);
         }
-    }
-    {
-        robrun_ntdata nt;
-        if (robrun_resolve_ntdata(&nt) != 0) {
-            printf("ROBRUN_NTDATA_FAIL=1\n");
-            return 1;
-        }
-        prm.nt_base = nt.kernel_base;
-        prm.psi_rva = nt.psi_rva;
     }
     {
         fn_NtQueryInformationProcess NtQueryInformationProcess =

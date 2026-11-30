@@ -5,8 +5,7 @@
  * 0x180000000: MEM_PRIVATE, PAGE_EXECUTE_READWRITE, no file path, not in the
  * PEB module list, with relocations applied and imports resolved. We
  * reproduce exactly that: allocate at the preferred base, copy sections,
- * apply base relocations when needed (our payload resolves its own imports),
- * and leave the header pages decommitted.
+ * apply base relocations and imports, and leave the header pages decommitted.
  */
 #include <windows.h>
 #include <stdio.h>
@@ -70,6 +69,69 @@ static int apply_relocations(uint8_t* image, size_t image_size, uint64_t delta) 
             /* other types: not needed for our x64 payload */
         }
         p += blk->SizeOfBlock;
+    }
+    return 0;
+}
+
+static DWORD import_rva_to_offset(IMAGE_NT_HEADERS* nt, DWORD rva) {
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        DWORD span = max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData);
+        if (rva >= sec[i].VirtualAddress &&
+            rva < sec[i].VirtualAddress + span)
+            return sec[i].PointerToRawData + (rva - sec[i].VirtualAddress);
+    }
+    return rva;
+}
+
+static int apply_imports(HANDLE host, uint8_t* image, size_t image_size,
+                         uint64_t base) {
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)image;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(image + dos->e_lfanew);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!rva) return 0;
+
+    IMAGE_IMPORT_DESCRIPTOR* desc =
+        (IMAGE_IMPORT_DESCRIPTOR*)(image + import_rva_to_offset(nt, rva));
+    for (DWORD d = 0; desc[d].Name; d++) {
+        if ((uint8_t*)(desc + d + 1) > image + image_size)
+            return -1;
+        const char* dll = (const char*)(image + import_rva_to_offset(nt, desc[d].Name));
+        printf("[mapper] resolving imports from %s\n", dll);
+        HMODULE mod = LoadLibraryA(dll);
+        if (!mod) {
+            printf("[mapper] LoadLibraryA(%s) failed (err=%lu)\n", dll, GetLastError());
+            return -1;
+        }
+        DWORD lookup_rva = desc[d].OriginalFirstThunk ?
+                           desc[d].OriginalFirstThunk : desc[d].FirstThunk;
+        uint64_t* lookup = (uint64_t*)(image + import_rva_to_offset(nt, lookup_rva));
+        for (DWORD i = 0; lookup[i]; i++) {
+            if ((uint8_t*)(lookup + i + 1) > image + image_size)
+                return -1;
+            FARPROC fn = NULL;
+            if (lookup[i] & IMAGE_ORDINAL_FLAG64) {
+                fn = GetProcAddress(mod, (LPCSTR)(lookup[i] & 0xFFFF));
+            } else {
+                IMAGE_IMPORT_BY_NAME* ibn =
+                    (IMAGE_IMPORT_BY_NAME*)(image + import_rva_to_offset(nt, (DWORD)lookup[i]));
+                if ((uint8_t*)ibn > image + image_size)
+                    return -1;
+                fn = GetProcAddress(mod, ibn->Name);
+            }
+            if (!fn) {
+                printf("[mapper] import %u from %s not found (err=%lu)\n",
+                       i, dll, GetLastError());
+                return -1;
+            }
+            uint64_t address = (uint64_t)(uintptr_t)fn;
+            SIZE_T written = 0;
+            if (!WriteProcessMemory(host,
+                                    (LPVOID)(base + desc[d].FirstThunk + i * 8),
+                                    &address, sizeof(address), &written) ||
+                written != sizeof(address))
+                return -1;
+        }
     }
     return 0;
 }
@@ -161,6 +223,13 @@ int robrun_manual_map(HANDLE host, const wchar_t* image_path,
             HeapFree(GetProcessHeap(), 0, image);
             return 1;
         }
+    }
+
+    if (apply_imports(host, image, file_size, base) != 0) {
+        printf("[mapper] import resolution failed\n");
+        VirtualFreeEx(host, remote, 0, MEM_RELEASE);
+        HeapFree(GetProcessHeap(), 0, image);
+        return 1;
     }
 
     DWORD header_span = (size_of_headers + 0xFFF) & ~0xFFFu;

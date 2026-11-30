@@ -203,18 +203,26 @@ int main(void) {
     /* ---- 11. ARTIC page-table identity map needs no persistent section ---- */
     {
         engine_ctx dctx; engine_ctx_init(&dctx);
+        dctx.phys_upper = PHYS_SIZE;
         maps_before = m.map_calls;
         unsigned unmaps_before = m.unmap_calls;
         CHECK(engine_install_identity_page_map(&dctx, &ops, PML4_PHYS) == ENGINE_OK);
-        CHECK(dctx.identity_va == (1ull << 39));
-        CHECK(dctx.identity_size == (ENGINE_IDENTITY_GIB_COUNT << 30));
+        uint64_t slot = dctx.identity_va >> 39;
+        uint64_t first = (dctx.identity_va & ((1ull << 39) - 1)) >> 30;
+        uint64_t count = dctx.identity_size >> 30;
+        CHECK(slot >= 10 && slot <= 109);
+        CHECK(first >= 110 && first <= 239);
+        CHECK(first + count == 256);
+        CHECK(dctx.identity_va == ((slot << 39) + (first << 30)));
+        CHECK(dctx.identity_size >= PHYS_SIZE);
         CHECK(dctx.identity_handle == 0 && dctx.identity_object == 0);
-        CHECK(phys_get64(&m, PML4_PHYS + 8) == ENGINE_IDENTITY_PML4E);
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS) ==
+        CHECK(phys_get64(&m, PML4_PHYS + 8 * slot) == ENGINE_IDENTITY_PML4E);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * (first - 1)) == 0);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * first) ==
               ENGINE_IDENTITY_PDPTE_FLAGS);
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 255 * 8) ==
-              ((255ull << 30) | ENGINE_IDENTITY_PDPTE_FLAGS));
-        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 256 * 8) == 0);
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * (first + count - 1)) ==
+              (((count - 1) << 30) | ENGINE_IDENTITY_PDPTE_FLAGS));
+        CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 8 * (first + count)) == 0);
         CHECK(phys_get64(&m, ENGINE_IDENTITY_PDPT_PHYS + 511 * 8) == 0);
         CHECK(m.map_calls == maps_before + 2);
         CHECK(m.unmap_calls == unmaps_before + 2);

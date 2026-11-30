@@ -34,15 +34,15 @@ typedef struct robrun_params {
     uint32_t flags;
     uint32_t host_pid;           /* pid of OUR mpnotify host (self match) */
     uint32_t target_pid;         /* pid of the target process (was reserved0) */
-    uint32_t device_handle;      /* AsIO2 handle duplicated into the host (0 = open locally) */
+    uint32_t reserved2;
     uint64_t marker_va;          /* target VA of the planted pattern */
     uint32_t marker_size;        /* pattern size in bytes */
     uint32_t reserved1;
     uint64_t write_tick;         /* 8-byte pattern written by the demo */
     uint64_t ram_upper;          /* physical memory upper bound (bytes) */
     uint64_t host_peb;           /* host PEB address (from ProcessBasicInformation) */
-    uint64_t nt_base;            /* running ntoskrnl base (EnumDeviceDrivers) */
-    uint32_t psi_rva;            /* RVA of PsInitialSystemProcess */
+    uint64_t nt_base;            /* filled by payload via SystemModuleInformation */
+    uint32_t psi_rva;            /* filled by payload from ntoskrnl exports */
     uint32_t reserved4;
     uint32_t ram_range_count;    /* valid physical RAM ranges (from firmware map) */
     uint32_t reserved3;

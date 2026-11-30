@@ -13,8 +13,8 @@
  *   sub_180053A80  copy through a physical view (write=0 read, 1=write)
  *   sub_1800593E0  high-level wrapper: split at 4 KiB, translate via cache,
  *                  range checks against ctx upper bound + mapped-range vector
- *   init (0x1800551E8-family)  identity-map setup: free PML4 slot <- 0x17
- *                  (PDPT at physical 0), 256 PDPTEs (j<<30)|0x87 at phys 0
+ *   init (0x1800551E8-family)  identity-map setup: randomized free PML4 slot
+ *                  and starting PDPT index, PML4E 0x17 (PDPT at physical 0)
  *
  * Context layout mirrors the recovered offsets:
  *   +0x10 section handle   +0x18 identity view VA     +0x20 PML4 base (walker)
@@ -123,8 +123,8 @@ int engine_mem_access(engine_ctx* ctx, engine_ops* ops, engine_cache* cache,
                       void* buf, uint64_t len, int write);
 
 /* Identity-map setup (init replica): read the PML4 at `own_pml4_phys`,
-   pick the first free slot, write PML4E 0x17 there and 256 PDPTEs
-   (j<<30)|0x87 at physical 0, then record the window VA. */
+   pick a randomized free slot and starting PDPT index, write PML4E 0x17,
+   then map contiguous 1 GiB pages from physical 0. */
 #define ENGINE_IDENTITY_PDPT_PHYS 0x0ull
 #define ENGINE_IDENTITY_PML4E     0x17ull /* PDPT at physical 0 | P|RW|US|A */
 #define ENGINE_IDENTITY_PDPTE_FLAGS 0x87ull

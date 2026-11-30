@@ -19,7 +19,7 @@ int main(void) {
     CHECK(offsetof(asio2_map_req, handle) == 0x10);
     CHECK(offsetof(asio2_map_req, view)   == 0x18);
     CHECK(offsetof(asio2_map_req, object) == 0x20);
-    CHECK(offsetof(robrun_params, device_handle) == 20);
+    CHECK(offsetof(robrun_params, reserved2) == 20);
     CHECK(offsetof(robrun_params, marker_va) == 24);
 
     /* 2. Serialize the captured seq 3679 map request */

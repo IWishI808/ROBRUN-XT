@@ -328,6 +328,15 @@ int engine_setup_identity_map(engine_ctx* ctx, engine_ops* ops,
     return ENGINE_OK;
 }
 
+static uint64_t engine_random_next(uint64_t* state) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545F4914F6CDD1Dull;
+}
+
 int engine_install_identity_page_map(engine_ctx* ctx, engine_ops* ops,
                                      uint64_t own_pml4_phys) {
     uint64_t pml4[512];
@@ -335,7 +344,12 @@ int engine_install_identity_page_map(engine_ctx* ctx, engine_ops* ops,
     uint64_t cr3 = own_pml4_phys & ROBRUN_PAGE_MASK;
     uint64_t ph = 0, pv = 0, po = 0, dh = 0, dv = 0, dob = 0;
     int rc = ENGINE_OK;
-    if (cr3 == 0)
+    uint64_t rng = (uint64_t)&ctx ^ cr3;
+#if defined(_M_X64) || defined(__x86_64__)
+    rng ^= __rdtsc();
+#endif
+    if (rng == 0) rng = 0x9E3779B97F4A7C15ull;
+    if (cr3 == 0 || ctx->phys_upper > ((256ull - 110) << 30))
         return ENGINE_ERR_MAP;
 
     /* Keep both installation views live while selecting the slot. Otherwise a
@@ -353,7 +367,9 @@ int engine_install_identity_page_map(engine_ctx* ctx, engine_ops* ops,
     }
 
     unsigned slot = 256;
-    for (unsigned i = 1; i < 256; i++) {
+    unsigned slot_start = 10 + (unsigned)(engine_random_next(&rng) % 100);
+    for (unsigned n = 0; n < 100; n++) {
+        unsigned i = 10 + (slot_start - 10 + n) % 100;
         if (pml4[i] == 0) { slot = i; break; }
     }
     if (slot == 256) {
@@ -361,10 +377,15 @@ int engine_install_identity_page_map(engine_ctx* ctx, engine_ops* ops,
         goto out;
     }
 
-    for (unsigned i = 0; i < 256; i++)
-        pdpt[i] = ((uint64_t)i << 30) | ENGINE_IDENTITY_PDPTE_FLAGS;
-    for (unsigned i = 256; i < 512; i++)
+    unsigned first;
+    do {
+        first = 110 + (unsigned)(engine_random_next(&rng) % 130);
+    } while (ctx->phys_upper && ((256ull - first) << 30) < ctx->phys_upper);
+    unsigned count = 256 - first;
+    for (unsigned i = 0; i < 512; i++)
         pdpt[i] = 0;
+    for (unsigned i = 0; i < count; i++)
+        pdpt[first + i] = ((uint64_t)i << 30) | ENGINE_IDENTITY_PDPTE_FLAGS;
     if (ops->view_copy(ops->user, dv, 0, pdpt, sizeof(pdpt), 1) != ENGINE_OK) {
         rc = ENGINE_ERR_VIEW;
         goto out;
@@ -393,8 +414,8 @@ out:
 
     ctx->identity_handle = 0;
     ctx->identity_object = 0;
-    ctx->identity_va = (uint64_t)slot << 39;
-    ctx->identity_size = ENGINE_IDENTITY_GIB_COUNT << 30;
+    ctx->identity_va = ((uint64_t)slot << 39) + ((uint64_t)first << 30);
+    ctx->identity_size = (uint64_t)count << 30;
     ctx->ranges[0].base = 0;
     ctx->ranges[0].size = ctx->identity_size;
     ctx->range_count = 1;
