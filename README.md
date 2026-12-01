@@ -17,8 +17,8 @@ the 2026-11-25/26 analysis (see
    from inside mpnotify.
 3. **Pathless payload** — a statically linked SDL2/CRT PE32+ image manually
    mapped at `0x180000000` (MEM_PRIVATE / RWX, outside the PEB module list),
-   with its PE header pages decommitted. A single fullscreen `Menu`/`SDL_app`
-   window handles menu controls and ESP rendering. The thread starts via
+   with its PE header pages decommitted. A transparent borderless `Menu`/`SDL_app`
+   window handles menu controls and ESP rendering without hiding the game. The thread starts via
    `NtCreateThreadEx`; ntdll exports are resolved by FNV-1a name hash through
    the host PEB.
 4. **Payload behavior (ARTIC replica)** —
@@ -52,7 +52,9 @@ the 2026-11-25/26 analysis (see
 - `src/common/` — protocol header (wire layout asserted), engine core,
   SHA-256 (driver verification), params contract.
 - `src/payload/` — the mapped payload with static SDL2/MSVC runtime and a
-  single fullscreen `Menu`/`SDL_app` window for menu and ESP rendering.
+  transparent `Menu`/`SDL_app` window for menu and ESP rendering. The BlueLock
+  interface provides six main tabs, with Poppins and Font Awesome atlases
+  rendered through `SDL_RenderGeometry`.
 - `src/loader/` — orchestration: driver deploy/service, host ASUSCERT setup,
   suspended host creation with Explorer parent, manual mapper, params, poll,
   verification, crash dump.
@@ -69,25 +71,28 @@ Run: `cc -std=c11 -Isrc/common -o build/test_X tests/test_X.c src/common/engine_
 ## Build & run
 
 - Build (Windows, VS 2020+): `cmd /c build\build.cmd` → `out\loader.exe`,
-  `out\payload.bin`.
+  `out\RR-EXT.exe`.
 - Run: `loader.exe [--target name.exe] [--marker] [--no-write] [--keep]`.
   Discovery defaults to physical EPROCESS/PEB/image validation with no target
   handle or marker operations. `--marker` opts into the benign notepad smoke
   test (marker allocation, physical read, and tick write); `--no-write` keeps
   only the read check. Marker setup failure falls back to physical-only mode.
-  Once the payload starts, mpnotify is always left alive: terminating a process
-  with an Mm-untracked raw PML4E can bugcheck during address-space teardown.
+  Once the payload starts, mpnotify is left alive: terminating a process with
+  an Mm-untracked raw PML4E can bugcheck during address-space teardown.
+- Press **Insert** to hide/show the compact menu. Hidden mode keeps ESP visible
+  and makes the overlay click-through; **Escape** also hides the menu.
+- `loader.exe --cleanup` removes only recognized injected hosts, restoring
+  their raw PML4 entry before process termination. Other mpnotify processes
+  are left untouched.
 
 ## Current status
 
 - Driver deploy/service, ASUSCERT gate, host creation, mapping, PEB walk,
   device open, EPROCESS bootstrap: working.
-- Physical scan: 4 MiB spans over firmware RAM ranges (from
-  `HKLM\HARDWARE\RESOURCEMAP\System Resources\Physical Memory\.Translated`),
-  holes avoided (16 MiB spans hung at 0x1100000 before this).
-- Scan throughput is the open item: ~2500 poll iterations per 4 MiB span
-  (uncached mapping view). Identity-window installation happens after the
-  bootstrap scan; only then IOCTLs drop to zero.
+- Low-stub System CR3 discovery and ActiveProcessLinks target discovery work
+  without a marker on ring1-amd.
+- The identity window is installed before feature reads, with zero driver
+  IOCTLs afterward; the full workflow is verified on ring1-amd.
 
 ## Deviations (documented)
 
