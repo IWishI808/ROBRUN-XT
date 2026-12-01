@@ -24,6 +24,7 @@
 #include "service_util.h"
 #include "mpnotify_patch.h"
 #include "physmem_dacl.h"
+#include "ntkrnldata.h"
 #include "rammap.h"
 #include "probe.h"
 #include "smbios.h"
@@ -341,44 +342,52 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
     wcscat_s(cmdline, MAX_PATH + 4, mpnotify);
     wcscat_s(cmdline, MAX_PATH + 4, L"\"");
 
-    /* session hop: create the host on the user's interactive desktop
-       (winsta0\default of the console session) so the menu is visible */
+    /* Always use winlogon.exe's unrestricted SYSTEM token on the user's
+       interactive desktop (winsta0\default of the console session) so that:
+       1. NtQuerySystemInformation(SystemModuleInformation) returns real kernel
+          base addresses (Explorer's medium-IL filtered token zeros them out on
+          Win11 24H2/25H2 when loader.exe runs in the same console session!).
+       2. The SDL2 overlay window is visible on the user's desktop. */
     {
         DWORD console_sid = WTSGetActiveConsoleSessionId();
         DWORD self_sid = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
-        if (console_sid != 0xFFFFFFFF && console_sid != self_sid) {
-            DWORD exp_pid = find_pid_by_name(L"explorer.exe");
-            HANDLE tok = session_process_token(console_sid, L"winlogon.exe", NULL);
-            if (tok) {
-                /* parent = explorer of that session (ARTIC-identical) */
-                HANDLE exp2 = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid);
-                if (exp2) {
-                    if (attr && six.lpAttributeList)
-                        UpdateProcThreadAttribute(attr, 0,
-                            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-                            &exp2, sizeof(exp2), NULL, NULL);
-                    CloseHandle(exp2);
-                }
-                six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
-                six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
-                six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
-                if (!attr) { six.StartupInfo.cb = sizeof(six); }
-                BOOL ok2 = CreateProcessAsUserW(tok, mpnotify, cmdline,
-                                                NULL, NULL, FALSE,
-                                                flags | EXTENDED_STARTUPINFO_PRESENT,
-                                                NULL, NULL, &six.StartupInfo, pi);
-                CloseHandle(tok);
-                if (ok2) {
-                    printf("[host] CreateProcessAsUser(mpnotify, session %lu,"
-                           " desktop winsta0\\default) -> ok\n",
-                           (unsigned long)console_sid);
-                    *host_pid_out = pi->dwProcessId;
-                    return pi->hProcess;
-                }
-                printf("[host] session-hop failed (err=%lu), falling back\n",
-                       GetLastError());
+        DWORD target_sid = (console_sid != 0xFFFFFFFF) ? console_sid : self_sid;
+        DWORD exp_pid = find_pid_by_name(L"explorer.exe");
+        HANDLE tok = session_process_token(target_sid, L"winlogon.exe", NULL);
+        if (tok) {
+            /* parent = explorer of that session (ARTIC-identical) */
+            HANDLE exp2 = exp_pid ? OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid) : NULL;
+            if (exp2) {
+                if (attr && six.lpAttributeList)
+                    UpdateProcThreadAttribute(attr, 0,
+                        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+                        &exp2, sizeof(exp2), NULL, NULL);
             }
+            six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+            six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
+            six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
+            if (!attr) { six.StartupInfo.cb = sizeof(six); }
+            BOOL ok2 = CreateProcessAsUserW(tok, mpnotify, cmdline,
+                                            NULL, NULL, FALSE,
+                                            flags | (attr && six.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                                            NULL, NULL, &six.StartupInfo, pi);
+            if (exp2) CloseHandle(exp2);
+            CloseHandle(tok);
+            if (ok2) {
+                if (attr) {
+                    DeleteProcThreadAttributeList(attr);
+                    HeapFree(GetProcessHeap(), 0, attr);
+                }
+                if (explorer) CloseHandle(explorer);
+                printf("[host] CreateProcessAsUser(mpnotify, session %lu,"
+                       " desktop winsta0\\default) -> ok\n",
+                       (unsigned long)target_sid);
+                *host_pid_out = pi->dwProcessId;
+                return pi->hProcess;
+            }
+            printf("[host] winlogon token spawn failed (err=%lu), falling back\n",
+                   GetLastError());
         }
     }
 
@@ -683,7 +692,13 @@ int wmain(int argc, wchar_t** argv) {
                 printf("[smbios] range %d: 0x%llX +0x%llX\n", k,
                        (unsigned long long)bases[k],
                        (unsigned long long)sizes[k]);
-            if (top) prm.ram_upper = top;
+            if (top > prm.ram_upper)
+                prm.ram_upper = top;
+            /* Always allow physical address space headroom above installed RAM
+               for PCIe/MMIO holes (typical 64 GB Intel systems place top RAM
+               up to ~68-72 GB physical). */
+            if (prm.ram_upper < 0x1200000000ull)
+                prm.ram_upper = 0x1200000000ull; /* 72 GiB physical ceiling */
             printf("[rammap] using %d firmware RAM ranges, top=0x%llX\n",
                    n, (unsigned long long)prm.ram_upper);
         }
@@ -702,6 +717,13 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     wcscpy_s(prm.target_name, 60, target_name);
+    {
+        robrun_ntdata ntd;
+        if (robrun_resolve_ntdata(&ntd) == 0 && ntd.kernel_base && ntd.psi_rva) {
+            prm.nt_base = ntd.kernel_base;
+            prm.psi_rva = ntd.psi_rva;
+        }
+    }
 
     if (robrun_write_params(host, &img, &prm) != 0) {
         printf("ROBRUN_MAP_FAIL=1\n");

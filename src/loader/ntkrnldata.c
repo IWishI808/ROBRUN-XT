@@ -32,6 +32,18 @@ static int read_file(LPCWSTR path, unsigned char** buf, DWORD* len) {
     return 0;
 }
 
+static DWORD rva_to_file_offset(const IMAGE_NT_HEADERS* nt, DWORD rva, DWORD image_len) {
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        DWORD span = max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData);
+        if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + span) {
+            DWORD off = sec[i].PointerToRawData + (rva - sec[i].VirtualAddress);
+            return off < image_len ? off : 0;
+        }
+    }
+    return rva < image_len ? rva : 0;
+}
+
 static int export_rva_by_name(const unsigned char* image, DWORD image_len,
                               const char* name, uint32_t* rva_out) {
     IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)image;
@@ -44,14 +56,22 @@ static int export_rva_by_name(const unsigned char* image, DWORD image_len,
         DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     DWORD exp_size = nt->OptionalHeader.
         DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-    if (!exp_rva || !exp_size || exp_rva + exp_size > image_len) return -1;
+    if (!exp_rva || !exp_size) return -1;
+    DWORD exp_off = rva_to_file_offset(nt, exp_rva, image_len);
+    if (!exp_off || exp_off + sizeof(IMAGE_EXPORT_DIRECTORY) > image_len) return -1;
     IMAGE_EXPORT_DIRECTORY* exp =
-        (IMAGE_EXPORT_DIRECTORY*)(image + exp_rva);
-    DWORD* names = (DWORD*)(image + exp->AddressOfNames);
-    WORD*  ords  = (WORD*)(image + exp->AddressOfNameOrdinals);
-    DWORD* funcs = (DWORD*)(image + exp->AddressOfFunctions);
+        (IMAGE_EXPORT_DIRECTORY*)(image + exp_off);
+    DWORD names_off = rva_to_file_offset(nt, exp->AddressOfNames, image_len);
+    DWORD ords_off  = rva_to_file_offset(nt, exp->AddressOfNameOrdinals, image_len);
+    DWORD funcs_off = rva_to_file_offset(nt, exp->AddressOfFunctions, image_len);
+    if (!names_off || !ords_off || !funcs_off) return -1;
+    DWORD* names = (DWORD*)(image + names_off);
+    WORD*  ords  = (WORD*)(image + ords_off);
+    DWORD* funcs = (DWORD*)(image + funcs_off);
     for (DWORD i = 0; i < exp->NumberOfNames; i++) {
-        const char* n = (const char*)(image + names[i]);
+        DWORD n_off = rva_to_file_offset(nt, names[i], image_len);
+        if (!n_off) continue;
+        const char* n = (const char*)(image + n_off);
         if (strcmp(n, name) == 0) {
             DWORD fn = funcs[ords[i]];
             if (fn >= exp_rva && fn < exp_rva + exp_size) return -1; /* forwarded */

@@ -40,8 +40,8 @@ int robrun_read_smbios_ranges(uint64_t* bases, uint64_t* sizes, int max_count) {
                 stop = *(uint64_t*)(p + 0x17);
                 have = 1;
             } else {
-                start = s32;
-                stop = e32;
+                start = (uint64_t)s32 * 1024ull;
+                stop = ((uint64_t)e32 + 1ull) * 1024ull - 1ull;
                 have = 1;
             }
         } else if (type == 20 && len >= 0x23) {
@@ -52,8 +52,8 @@ int robrun_read_smbios_ranges(uint64_t* bases, uint64_t* sizes, int max_count) {
                 stop = *(uint64_t*)(p + 0x1B);
                 have = 1;
             } else {
-                start = s32;
-                stop = e32;
+                start = (uint64_t)s32 * 1024ull;
+                stop = ((uint64_t)e32 + 1ull) * 1024ull - 1ull;
                 have = 1;
             }
         }
