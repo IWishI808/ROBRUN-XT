@@ -13,11 +13,23 @@
 #include "service_util.h"
 #include "../common/sha256.h"
 #include "asio2_blob.h"
+#include "cloud_fetch.h"
 
 #define ASIO2_SYS_PATH L"C:\\Windows\\System32\\drivers\\AsIO2.sys"
 /* analyzed driver: SHA-256 a7860e110f7a292d621006b7208a634504fb5be417fd71e219060381b9a891e6 */
 static const char* ASIO2_SHA256 =
     "a7860e110f7a292d621006b7208a634504fb5be417fd71e219060381b9a891e6";
+
+static void sha256_buffer_hex(const uint8_t* data, size_t len, char out[65]) {
+    uint8_t digest[32];
+    sha256(data, len, digest);
+    static const char hexd[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i*2] = hexd[digest[i] >> 4];
+        out[i*2+1] = hexd[digest[i] & 15];
+    }
+    out[64] = 0;
+}
 
 static int file_sha256_hex(const wchar_t* path, char out[65]) {
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -36,26 +48,40 @@ static int file_sha256_hex(const wchar_t* path, char out[65]) {
         return -1;
     }
     CloseHandle(h);
-    uint8_t digest[32];
-    sha256(filebuf, got, digest);
-    static const char hexd[] = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) {
-        out[i*2] = hexd[digest[i] >> 4];
-        out[i*2+1] = hexd[digest[i] & 15];
-    }
-    out[64] = 0;
+    sha256_buffer_hex(filebuf, got, out);
     return 0;
 }
 
-static int write_driver_file(void) {
+static int write_driver_bytes(const uint8_t* bytes, size_t len) {
     HANDLE h = CreateFileW(ASIO2_SYS_PATH, GENERIC_WRITE, 0, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE)
         return -1;
     DWORD written = 0;
-    BOOL ok = WriteFile(h, asio2_blob, (DWORD)asio2_blob_len, &written, NULL);
+    BOOL ok = WriteFile(h, bytes, (DWORD)len, &written, NULL);
     CloseHandle(h);
-    return (ok && written == asio2_blob_len) ? 0 : -1;
+    return (ok && written == (DWORD)len) ? 0 : -1;
+}
+
+static int write_driver_file(void) {
+    uint8_t* cloud_buf = NULL;
+    size_t cloud_len = 0;
+    if (robrun_cloud_download_pe(L"/tools/AsIO2.sys", &cloud_buf, &cloud_len) == 0 &&
+        cloud_buf != NULL) {
+        char cloud_sha[65];
+        sha256_buffer_hex(cloud_buf, cloud_len, cloud_sha);
+        if (cloud_len == asio2_blob_len && _stricmp(cloud_sha, ASIO2_SHA256) == 0) {
+            int rc = write_driver_bytes(cloud_buf, cloud_len);
+            HeapFree(GetProcessHeap(), 0, cloud_buf);
+            if (rc == 0)
+                return 0;
+        } else {
+            printf("[driver] cloud AsIO2.sys hash/size mismatch (%s, %zu bytes), using embedded fallback\n",
+                   cloud_sha, cloud_len);
+            HeapFree(GetProcessHeap(), 0, cloud_buf);
+        }
+    }
+    return write_driver_bytes(asio2_blob, asio2_blob_len);
 }
 
 static int service_control_code(const wchar_t* name, DWORD* state_out) {

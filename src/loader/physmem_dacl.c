@@ -12,6 +12,7 @@
  */
 #include <windows.h>
 #include <aclapi.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdint.h>
 #include "physmem_dacl.h"

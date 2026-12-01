@@ -23,10 +23,44 @@
 #include "mapper.h"
 #include "service_util.h"
 #include "mpnotify_patch.h"
+#include "physmem_dacl.h"
 #include "rammap.h"
 #include "probe.h"
 #include "smbios.h"
+#include "bootstrapper_policy.h"
 #include "../common/params.h"
+#include "../common/asio2_protocol.h"
+#if defined(_MSC_VER) && defined(_WIN64)
+#include "../../third_party/themida/SecureEngineMacros.h"
+#define RX_LOADER_VM_TIGER_START VM_TIGER_RED_START
+#define RX_LOADER_VM_TIGER_END   VM_TIGER_RED_END
+#else
+#define RX_LOADER_VM_TIGER_START
+#define RX_LOADER_VM_TIGER_END
+#endif
+
+static int win32_stdin_read_chunk(void* user, uint8_t* dst, size_t want, size_t* got) {
+    HANDLE h = (HANDLE)user;
+    *got = 0;
+    if (!h || h == INVALID_HANDLE_VALUE)
+        return -1;
+    DWORD to_read = want > 0x100000u ? 0x100000u : (DWORD)want;
+    DWORD bytes_read = 0;
+    if (!ReadFile(h, dst, to_read, &bytes_read, NULL))
+        return -1;
+    *got = (size_t)bytes_read;
+    return 0;
+}
+
+static void print_bootstrapper_status(unsigned outcome, unsigned failure,
+                                      unsigned progress, const char* last_failure) {
+    char line[512];
+    if (robrun_format_status_line(line, sizeof(line), outcome, failure,
+                                  progress, last_failure) == 0) {
+        fputs(line, stdout);
+        fflush(stdout);
+    }
+}
 
 typedef LONG NTSTATUS;
 typedef NTSTATUS (NTAPI *fn_NtCreateThreadEx)(PHANDLE, ACCESS_MASK, PVOID, HANDLE,
@@ -58,6 +92,100 @@ static void write_host_dump(HANDLE host, DWORD pid) {
 
 #define MARKER_SIZE 64
 
+static int cleanup_injected_host(DWORD pid, uint64_t params_va) {
+    HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_VM_READ |
+                                 PROCESS_QUERY_LIMITED_INFORMATION |
+                                 PROCESS_SUSPEND_RESUME, FALSE, pid);
+    if (!process) return 0;
+    robrun_params prm;
+    SIZE_T got = 0;
+    if (!params_va) {
+        for (uint64_t rva = 0x400000; rva < 0x800000 && !params_va;
+             rva += 0x1000) {
+            uint32_t header[4];
+            uint64_t candidate = 0x180000000ull + rva;
+            if (ReadProcessMemory(process, (LPCVOID)candidate, header,
+                                  sizeof(header), &got) && got == sizeof(header) &&
+                header[0] == ROBRUN_PARAMS_MAGIC &&
+                header[1] == ROBRUN_PARAMS_VERSION && header[3] == pid)
+                params_va = candidate;
+        }
+    }
+    got = 0;
+    if (!params_va || !ReadProcessMemory(process, (LPCVOID)params_va,
+                                         &prm, sizeof(prm), &got) ||
+        got != sizeof(prm) || prm.magic != ROBRUN_PARAMS_MAGIC ||
+        prm.api_version != ROBRUN_PARAMS_VERSION || prm.host_pid != pid) {
+        CloseHandle(process);
+        return 0;
+    }
+
+    typedef LONG (NTAPI *fn_ProcessState)(HANDLE);
+    fn_ProcessState suspend_process = (fn_ProcessState)
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess");
+    fn_ProcessState resume_process = (fn_ProcessState)
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtResumeProcess");
+    if (!suspend_process || suspend_process(process) < 0) {
+        CloseHandle(process);
+        return 0;
+    }
+
+    int can_terminate = 1;
+    uint64_t slot = prm.out_identity_va >> 39;
+    uint64_t entry_value = ~0ull;
+    if (prm.out_self_cr3 && slot >= 10 && slot <= 255) {
+        can_terminate = 0;
+        HANDLE device = CreateFileW(L"\\\\.\\Asusgio2", GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (device != INVALID_HANDLE_VALUE) {
+            uint64_t req[5] = { 0x1000, prm.out_self_cr3 & ~0xFFFull, 0, 0, 0 };
+            DWORD bytes = 0;
+            if (DeviceIoControl(device, ASIO2_IOCTL_MAP, req, 40, req, 40,
+                                &bytes, NULL) && req[3]) {
+                volatile uint64_t* entry = (volatile uint64_t*)
+                    (req[3] + slot * 8);
+                uint64_t value = *entry;
+                entry_value = value;
+                if (value != 0) {
+                    *entry = 0;
+                    MemoryBarrier();
+                }
+                can_terminate = 1;
+                DeviceIoControl(device, ASIO2_IOCTL_UNMAP, req, 40, req, 40,
+                                &bytes, NULL);
+            }
+            CloseHandle(device);
+        }
+    }
+
+    BOOL terminated = FALSE;
+    if (can_terminate)
+        terminated = TerminateProcess(process, 0);
+    else if (resume_process)
+        resume_process(process);
+    printf("[cleanup] host pid=%lu pml4_slot=%llu entry=0x%llX restored=%d terminated=%d\n",
+           pid, (unsigned long long)slot, entry_value,
+           can_terminate, terminated ? 1 : 0);
+    CloseHandle(process);
+    return terminated ? 1 : 0;
+}
+
+static void cleanup_test_hosts(void) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"mpnotify.exe") == 0)
+                cleanup_injected_host(pe.th32ProcessID, 0);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
 static DWORD find_pid_by_name(const wchar_t* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE)
@@ -77,9 +205,11 @@ static DWORD find_pid_by_name(const wchar_t* name) {
     return pid;
 }
 
-/* duplicate the token of explorer.exe running in `sid` (the console
-   session) so the host lands on the user's visible desktop */
-static HANDLE session_user_token(DWORD sid, DWORD* explorer_pid_out) {
+/* duplicate a process token from the console session.  The elevated host
+   uses winlogon's token: Explorer's filtered token hides kernel addresses
+   from SystemModuleInformation on current Windows builds. */
+static HANDLE session_process_token(DWORD sid, const wchar_t* image_name,
+                                    DWORD* process_pid_out) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return NULL;
     PROCESSENTRY32W pe;
@@ -88,7 +218,7 @@ static HANDLE session_user_token(DWORD sid, DWORD* explorer_pid_out) {
     HANDLE token = NULL;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"explorer.exe") != 0) continue;
+            if (_wcsicmp(pe.szExeFile, image_name) != 0) continue;
             DWORD ps = 0;
             if (!ProcessIdToSessionId(pe.th32ProcessID, &ps) || ps != sid) continue;
             HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
@@ -101,7 +231,7 @@ static HANDLE session_user_token(DWORD sid, DWORD* explorer_pid_out) {
                                      SecurityImpersonation, TokenPrimary,
                                      &primary)) {
                     token = primary;
-                    if (explorer_pid_out) *explorer_pid_out = pe.th32ProcessID;
+                    if (process_pid_out) *process_pid_out = pe.th32ProcessID;
                 }
                 CloseHandle(tok);
             }
@@ -129,7 +259,7 @@ static BOOL start_console_process(const wchar_t* exe, const wchar_t* cmdline,
     DWORD self_sid = 0;
     ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
     if (console_sid != 0xFFFFFFFF && console_sid != self_sid) {
-        HANDLE tok = session_user_token(console_sid, NULL);
+        HANDLE tok = session_process_token(console_sid, L"explorer.exe", NULL);
         if (tok) {
             si.lpDesktop = (LPWSTR)L"winsta0\\default";
             BOOL ok = CreateProcessAsUserW(tok, exe, (LPWSTR)cmdline,
@@ -160,8 +290,13 @@ static BOOL start_console_process(const wchar_t* exe, const wchar_t* cmdline,
 static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
                                              DWORD* host_pid_out) {
     wchar_t mpnotify[MAX_PATH];
-    GetSystemDirectoryW(mpnotify, MAX_PATH);
-    wcscat_s(mpnotify, MAX_PATH, L"\\mpnotify.exe");
+    const wchar_t* prepared = robrun_get_mpnotify_host_path();
+    if (prepared && prepared[0]) {
+        wcscpy_s(mpnotify, MAX_PATH, prepared);
+    } else {
+        GetSystemDirectoryW(mpnotify, MAX_PATH);
+        wcscat_s(mpnotify, MAX_PATH, L"\\mpnotify.exe");
+    }
 
     STARTUPINFOW si;
     memset(&si, 0, sizeof(si));
@@ -181,7 +316,7 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
         memset(&six, 0, sizeof(six));
         six.StartupInfo.cb = sizeof(six);
         six.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        six.StartupInfo.wShowWindow = SW_HIDE;
+        six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
         SIZE_T attr_size = 0;
         InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
         attr = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_size);
@@ -198,7 +333,7 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
     } else {
         six.StartupInfo.cb = sizeof(six);
         six.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        six.StartupInfo.wShowWindow = SW_HIDE;
+        six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
     }
 
     wchar_t cmdline[MAX_PATH + 4];
@@ -213,8 +348,8 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
         DWORD self_sid = 0;
         ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
         if (console_sid != 0xFFFFFFFF && console_sid != self_sid) {
-            DWORD exp_pid = 0;
-            HANDLE tok = session_user_token(console_sid, &exp_pid);
+            DWORD exp_pid = find_pid_by_name(L"explorer.exe");
+            HANDLE tok = session_process_token(console_sid, L"winlogon.exe", NULL);
             if (tok) {
                 /* parent = explorer of that session (ARTIC-identical) */
                 HANDLE exp2 = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid);
@@ -226,7 +361,7 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
                     CloseHandle(exp2);
                 }
                 six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
-                six.StartupInfo.wShowWindow = SW_HIDE;
+                six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
                 six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
                 if (!attr) { six.StartupInfo.cb = sizeof(six); }
                 BOOL ok2 = CreateProcessAsUserW(tok, mpnotify, cmdline,
@@ -274,54 +409,101 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
 }
 
 int wmain(int argc, wchar_t** argv) {
+    RX_LOADER_VM_TIGER_START
     setvbuf(stdout, NULL, _IONBF, 0);
-    const wchar_t* target_name = L"notepad.exe";
-    const wchar_t* payload_path = L"RR-EXT.exe";
-    int do_write = 0;
-    int allow_marker = 0;
-    int keep = 0;
-    for (int i = 1; i < argc; i++) {
-        if (_wcsicmp(argv[i], L"--target") == 0 && i + 1 < argc)
-            target_name = argv[++i];
-        else if (_wcsicmp(argv[i], L"--payload") == 0 && i + 1 < argc)
-            payload_path = argv[++i];
-        else if (_wcsicmp(argv[i], L"--marker") == 0) {
-            allow_marker = 1;
-            do_write = 1;
-        }
-        else if (_wcsicmp(argv[i], L"--no-write") == 0)
-            do_write = 0;
-        else if (_wcsicmp(argv[i], L"--no-marker") == 0) {
-            allow_marker = 0;
-            do_write = 0;
-        }
-        else if (_wcsicmp(argv[i], L"--keep") == 0)
-            keep = 1;
-        else if (_wcsicmp(argv[i], L"--probe") == 0) {
-            if (robrun_ensure_asio2() != 0) return 1;
-            return run_probe();
-        }
+    robrun_cli_options opt;
+    robrun_parse_cli(argc, (const wchar_t* const*)argv, &opt);
+
+    const wchar_t* target_name = opt.target_name;
+    const wchar_t* payload_path = opt.payload_path;
+    int use_stdin = opt.use_stdin;
+    int do_write = opt.do_write;
+    int allow_marker = opt.allow_marker;
+    int keep = opt.keep;
+    int cleanup_only = opt.cleanup_only;
+
+    if (opt.probe_only) {
+        if (robrun_ensure_asio2() != 0) return 1;
+        return run_probe();
     }
+
+    /* If --stdin was specified by ringx-loader, ingest the framed PE image
+       from STD_INPUT_HANDLE into RAM immediately so the payload never
+       touches the filesystem. */
+    uint8_t* stdin_payload_buf = NULL;
+    size_t stdin_payload_len = 0;
+    if (use_stdin) {
+        HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if (robrun_read_framed_payload(win32_stdin_read_chunk, h_in,
+                                       &stdin_payload_buf, &stdin_payload_len) != 0) {
+            printf("ROBRUN_MAP_FAIL=1 (invalid stdin payload stream)\n");
+            print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                      ROBRUN_BOOT_FAILURE_PIPELINE, 0,
+                                      "Invalid in-memory payload stream");
+            return 1;
+        }
+        printf("[stdin] received %zu-byte PE payload in memory (zero-disk)\n",
+               stdin_payload_len);
+    }
+
     printf("ROBRUN_LOADER_START target=%ls\n", target_name);
+    if (cleanup_only) {
+        cleanup_test_hosts();
+        if (stdin_payload_buf) {
+            SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+            free(stdin_payload_buf);
+        }
+        return 0;
+    }
 
     /* 1. driver + service */
     if (robrun_ensure_asio2() != 0) {
         printf("ROBRUN_DRIVER_FAIL=1\n");
+        if (stdin_payload_buf) {
+            SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+            free(stdin_payload_buf);
+        }
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 1,
+                                  "Driver failed to start");
         return 1;
     }
     printf("ROBRUN_DRIVER_OK=1\n");
 
+    (void)robrun_ensure_physmem_dacl();
+
     if (robrun_ensure_mpnotify_asuscert() != 0) {
         printf("ROBRUN_HOSTPATCH_FAIL=1\n");
+        SetEnvironmentVariableW(L"RINGX_AUTH_TOKEN", NULL);
+        SetEnvironmentVariableW(L"RINGX_AUTH_HWID", NULL);
+        if (stdin_payload_buf) {
+            SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+            free(stdin_payload_buf);
+        }
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 1,
+                                  "Host preparation failed");
         return 1;
     }
+    SetEnvironmentVariableW(L"RINGX_AUTH_TOKEN", NULL);
+    SetEnvironmentVariableW(L"RINGX_AUTH_HWID", NULL);
     printf("ROBRUN_HOSTPATCH_OK=1\n");
 
-    /* 2. target: reuse if running, else start notepad from System32.
-       When the target is accessible, keep its pid stable before planting the
-       optional smoke marker. Physical-only mode needs only the pid. */
-    DWORD target_pid = find_pid_by_name(target_name);
+    /* Safely unmap PML4 identity slot & terminate any stale mpnotify host
+       so Local\IgniteRobRunPhysicalMap mutex never collides */
+    cleanup_test_hosts();
+
+    /* 2. target: reuse explicit PID from ringx-loader or find running process by name.
+       In standalone test mode, try to start from System32/Steam if not running, or
+       wait up to 120 seconds when launched via --stdin. */
+    DWORD target_pid = opt.target_pid ? (DWORD)opt.target_pid : find_pid_by_name(target_name);
     int we_started_target = 0;
+    if (!target_pid && use_stdin) {
+        for (int wait_i = 0; wait_i < 1200 && !target_pid; wait_i++) {
+            target_pid = find_pid_by_name(target_name);
+            if (!target_pid) Sleep(100);
+        }
+    }
     if (!target_pid) {
         wchar_t path[MAX_PATH];
         GetSystemDirectoryW(path, MAX_PATH);
@@ -346,6 +528,13 @@ int wmain(int argc, wchar_t** argv) {
         if (!started) {
             printf("ROBRUN_TARGET_FAIL=1 (cannot start %ls, err=%lu)\n",
                    target_name, GetLastError());
+            if (stdin_payload_buf) {
+                SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+                free(stdin_payload_buf);
+            }
+            print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                      ROBRUN_BOOT_FAILURE_PROCESS_NOT_FOUND, 1,
+                                      "Game process not found. Please start the game first.");
             return 1;
         }
         target_pid = new_pid;
@@ -416,13 +605,31 @@ int wmain(int argc, wchar_t** argv) {
     HANDLE host = open_host_with_explorer_parent(&host_pi, &host_pid);
     if (!host) {
         printf("ROBRUN_HOST_FAIL=1\n");
+        if (stdin_payload_buf) {
+            SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+            free(stdin_payload_buf);
+        }
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 1,
+                                  "Host process creation failed");
         return 1;
     }
 
-    /* 4. pathless manual map at 0x180000000 */
+    /* 4. pathless manual map at 0x180000000 (from RAM when --stdin, else from file) */
     robrun_mapped_image img;
-    if (robrun_manual_map(host, payload_path, &img) != 0) {
+    int map_rc = use_stdin
+        ? robrun_manual_map_memory(host, stdin_payload_buf, stdin_payload_len, &img)
+        : robrun_manual_map(host, payload_path, &img);
+    if (stdin_payload_buf) {
+        SecureZeroMemory(stdin_payload_buf, stdin_payload_len);
+        free(stdin_payload_buf);
+        stdin_payload_buf = NULL;
+    }
+    if (map_rc != 0) {
         printf("ROBRUN_MAP_FAIL=1\n");
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 2,
+                                  "Payload manual mapping failed");
         return 1;
     }
 
@@ -498,6 +705,9 @@ int wmain(int argc, wchar_t** argv) {
 
     if (robrun_write_params(host, &img, &prm) != 0) {
         printf("ROBRUN_MAP_FAIL=1\n");
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 2,
+                                  "Failed to write payload parameters");
         return 1;
     }
 
@@ -505,6 +715,9 @@ int wmain(int argc, wchar_t** argv) {
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateThreadEx");
     if (!NtCreateThreadEx) {
         printf("ROBRUN_MAP_FAIL=1 (no NtCreateThreadEx)\n");
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 2,
+                                  "NtCreateThreadEx unavailable");
         return 1;
     }
     HANDLE thread = NULL;
@@ -513,6 +726,9 @@ int wmain(int argc, wchar_t** argv) {
                                    NULL, 0, 0, 0, 0, NULL);
     if (st < 0) {
         printf("ROBRUN_MAP_FAIL=1 (NtCreateThreadEx 0x%lX)\n", (unsigned long)st);
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 2,
+                                  "Payload thread creation failed");
         return 1;
     }
     printf("[host] payload thread started\n");
@@ -587,6 +803,9 @@ int wmain(int argc, wchar_t** argv) {
         }
         write_host_dump(host, host_pid);
         printf("ROBRUN_TIMEOUT=1\n");
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_ENTRY_NOT_OBSERVED, 2,
+                                  "Payload bootstrap timed out");
         return 1;
     }
     printf("ROBRUN_STATUS=%lu\n", out.out_status);
@@ -601,20 +820,22 @@ int wmain(int argc, wchar_t** argv) {
     printf("\n");
     printf("ROBRUN_READ_CRC=0x%08lX\n", out.out_read_crc);
 
-    /* fresh params read: the GUI's VEH (or later writes) may have updated
-       the block after our last poll — report the true final state */
-    {
+    /* Wait up to 3.0s for gui_thread + feat_tick() to initialize SDL,
+       resolve ROB RUN modules (UnityPlayer.dll + GameAssembly.dll + GOM),
+       and run the automatic physical R/W self-test. */
+    for (int gw = 0; gw < 30; gw++) {
+        Sleep(100);
         robrun_params fin;
         if (ReadProcessMemory(host, (LPCVOID)(img.remote_base + img.params_rva),
-                              &fin, sizeof(fin), NULL))
+                              &fin, sizeof(fin), NULL)) {
             out = fin;
+            if (out.out_dbg[63] >= 60 && out.out_dbg[49] != 0)
+                break;
+        }
     }
     printf("ROBRUN_FINAL_PAT=");
     for (int k = 0; k < 64; k++) printf("%02x", out.out_pattern[k]);
     printf("\n");
-    /* read verification: captured bytes match the planted pattern; if a VEH
-       record overwrote out_pattern, the payload's pre-write CRC still proves
-       the read */
     u32 pcrc = 0xFFFFFFFFu;
     for (int i = 0; i < MARKER_SIZE; i++) {
         pcrc ^= pattern[i];
@@ -626,8 +847,24 @@ int wmain(int argc, wchar_t** argv) {
                   (memcmp(out.out_pattern, pattern, MARKER_SIZE) == 0 ||
                    (out.out_read_crc == pcrc && out.out_status == ROBRUN_STATUS_OK));
     printf("ROBRUN_DBG=");
-    for (int k = 0; k < 48; k++) printf("%02x", out.out_dbg[k]);
+    for (int k = 0; k < 64; k++) printf("%02x", out.out_dbg[k]);
     printf("\n");
+    {
+        unsigned int r_ops = (unsigned int)out.out_dbg[56] |
+                             ((unsigned int)out.out_dbg[57] << 8) |
+                             ((unsigned int)out.out_dbg[58] << 16);
+        unsigned int w_ops = (unsigned int)out.out_dbg[59] |
+                             ((unsigned int)out.out_dbg[60] << 8) |
+                             ((unsigned int)out.out_dbg[61] << 16);
+        printf("ROBRUN_GUI_STAGE=%u\n", (unsigned)out.out_dbg[63]);
+        printf("ROBRUN_RW_SELFTEST=0x%02X\n", (unsigned)out.out_dbg[49]);
+        printf("ROBRUN_CHAIN_STAGE=%u\n", (unsigned)out.out_dbg[48]);
+        printf("ROBRUN_UNITY_MODULES=up:%u ga:%u gom:%u ue:%u cam:%u actors:%u\n",
+               (unsigned)out.out_dbg[50], (unsigned)out.out_dbg[51],
+               (unsigned)out.out_dbg[52], (unsigned)out.out_dbg[53],
+               (unsigned)out.out_dbg[54], (unsigned)out.out_dbg[55]);
+        printf("ROBRUN_PHYS_RW_OPS=reads:%u writes:%u\n", r_ops, w_ops);
+    }
     printf("ROBRUN_READ_VERIFIED=%d\n", read_ok ? 1 : 0);
 
     int write_ok = 0;
@@ -666,5 +903,14 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(host);
     if (target) CloseHandle(target);
     CloseHandle(host_pi.hThread);
+    if (success) {
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_RETURNED,
+                                  ROBRUN_BOOT_FAILURE_NONE, 3, "");
+    } else {
+        print_bootstrapper_status(ROBRUN_BOOT_OUTCOME_FAILED,
+                                  ROBRUN_BOOT_FAILURE_PIPELINE, 2,
+                                  "Target discovery or physical verification failed");
+    }
+    RX_LOADER_VM_TIGER_END
     return success ? 0 : 1;
 }

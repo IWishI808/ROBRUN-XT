@@ -12,11 +12,16 @@ typedef struct robrun_mapped_image {
     uint32_t params_rva;     /* RVA of the ".params" section (0 if absent) */
 } robrun_mapped_image;
 
-/* Map a PE image into `host` at the preferred base (0x180000000 for our
-   payload), pathless: no file path association, no PEB registration.
-   Applies relocations when the remote base differs from the preferred base,
-   and resolves the static SDL/CRT payload's Win32 import table.
-   Returns 0 on success. */
+/* Map a PE image from an in-memory buffer into `host` at the preferred base
+   (0x180000000 for our payload), pathless: no file path association, no PEB
+   registration. Makes a local copy for relocations, resolves the static
+   SDL/CRT payload's Win32 import table, and decommits the remote PE header
+   pages. Returns 0 on success. */
+int robrun_manual_map_memory(HANDLE host, const uint8_t* image_bytes,
+                             size_t image_size, robrun_mapped_image* out);
+
+/* Map a PE image from a file on disk into `host` (reads the file and forwards
+   to robrun_manual_map_memory). Returns 0 on success. */
 int robrun_manual_map(HANDLE host, const wchar_t* image_path,
                       robrun_mapped_image* out);
 
