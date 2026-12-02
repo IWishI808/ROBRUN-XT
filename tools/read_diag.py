@@ -42,10 +42,12 @@ def fnv1a(data: bytes) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    as_json = "--json" in sys.argv
+    if len(args) != 1:
         print(__doc__)
         return 2
-    raw = open(sys.argv[1], "rb").read()
+    raw = open(args[0], "rb").read()
 
     magic, version, size, checksum = struct.unpack_from("<QIII", raw, 0)
     if magic != MAGIC:
@@ -69,6 +71,23 @@ def main() -> int:
     (n0, n1, n2, k0, k1, k2, l_ue, l_br, name_count, fail_count,
      fail_total, read_total, write_total, _reserved) = struct.unpack_from("<14I", raw, 128)
     l_nodes, l_names = (n0, n1, n2), (k0, k1, k2)
+
+    if as_json:
+        import json as _json
+        print(_json.dumps({
+            "verdict": verdict,
+            "verdict_name": VERDICT.get(verdict, hex(verdict)),
+            "chain_stage": chain_stage, "target_pid": target_pid,
+            "self_cr3": self_cr3, "target_cr3": target_cr3,
+            "unityplayer": mod_up, "gameassembly": mod_ga, "gom": gom,
+            "camera": cam, "ue_go": ue_go, "ue_comp": ue_comp,
+            "phys_upper": phys_upper, "identity_va": id_va, "identity_size": id_size,
+            "list_nodes": list(l_nodes), "list_names": list(l_names),
+            "ue_hits": l_ue, "br_hits": l_br, "name_count": name_count,
+            "fail_count": fail_count, "fail_total": fail_total,
+            "read_total": read_total, "write_total": write_total,
+        }, indent=2))
+        return 0
 
     print(f"verdict        : {VERDICT.get(verdict, hex(verdict))}")
     print(f"chain stage    : {chain_stage}")
