@@ -105,11 +105,15 @@ def main() -> int:
                   f"err={err} x{count}")
 
     probe_off = 184 + FAIL_SLOTS * 32 + NAME_SLOTS * 64
-    game_obj, probe_count = struct.unpack_from("<QI", raw, probe_off)
+    ue_klass, ue_klass_rva = struct.unpack_from("<QQ", raw, probe_off)
+    if ue_klass:
+        print(f"\nUnityEntry klass: 0x{ue_klass:X}   RVA=0x{ue_klass_rva:X}"
+              + ("   <-- seed this per GameAssembly build" if ue_klass_rva else ""))
+    game_obj, probe_count = struct.unpack_from("<QI", raw, probe_off + 16)
     if game_obj:
         print(f"\nGame object     : 0x{game_obj:X}")
         print(f"chain probe ({probe_count} fields with a readable class):")
-        pbase = probe_off + 16
+        pbase = probe_off + 32
         for i in range(min(probe_count, 48)):
             off, klass, ptr, kptr, nptr = struct.unpack_from("<IIQQQ", raw, pbase + i * 72)
             nm = raw[pbase + i * 72 + 32: pbase + i * 72 + 72].split(b"\0")[0]

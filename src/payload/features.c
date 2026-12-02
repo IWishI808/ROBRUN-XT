@@ -179,11 +179,16 @@ static int f_r8_ok(u64 a, u64* out) {
 }
 /* Drop the translation cache so a failed read is retried with fresh page tables
    instead of the possibly-stale cached PDPT/PD/PT pages. */
+static void f_kcache_flush(void);
+
 static void f_cache_drop(void) {
     engine_cache_init(&f_cache);
     f_cache.cr3 = g_tgt_cr3;
     f_cache.generation = g_ctx.generation;
     f_cache_ready = 1;
+    /* Page tables just changed underneath us; any class name learned before
+       this point may have come from a stale translation. */
+    f_kcache_flush();
 }
 static u32 f_r4(u64 a) { u32 v = 0; f_r(a, &v, 4); return v; }
 static int f_r32(u64 a) { int v = 0; f_r(a, &v, 4); return v; }
@@ -243,6 +248,21 @@ static int f_read_ascii(u64 addr, char* out, int cap) {
     return o > 0;
 }
 
+/* A class name is a C identifier-ish ASCII token. Anything else is a read that
+   landed on garbage (stale translation, GC window, wrong offset) and must never
+   be cached: caching it poisons that klass for the rest of the session, after
+   which f_cls_is() can never match it again — which is exactly how a working
+   chain turned into "UnityEntry not found" mid-session. */
+static int f_name_plausible(const char* s) {
+    return fdiag_name_plausible(s);
+}
+
+/* Class names are cached per target; a new target (or a dropped translation
+   cache) invalidates every learned name. */
+static void f_kcache_flush(void) {
+    mem_set(s_kcache, 0, sizeof(s_kcache));
+}
+
 static int f_cls(u64 obj, char* out, int cap) {
     out[0] = 0;
     if (!f_ok(obj)) return 0;
@@ -274,6 +294,11 @@ static int f_cls(u64 obj, char* out, int cap) {
         f_cache_drop();
         if (!f_r8_ok(k + 0x10, &np) || !f_read_ascii(np, buf, sizeof(buf)))
             return 0;
+    }
+
+    if (!f_name_plausible(buf)) {
+        /* Do not cache, and do not answer: this read is not a class name. */
+        return 0;
     }
 
     s_kcache[slot].klass = k;
@@ -409,6 +434,12 @@ static u64 f_mod(const char* lower) {
 
 /* ---------- Unity GameObjectManager walks ---------- */
 
+/* The GameObjectManager list is not small: on a live ROB RUN session it exceeds
+   8192 nodes and the old 8192 cap silently truncated every search, so a real
+   object past the cap was reported "absent". The sentinel (node == head) is the
+   real terminator; this cap only exists to bound a corrupt/cyclic list. */
+#define F_GOM_WALK_CAP 262144
+
 /* Bounded component scan used by the name-independent fallback. */
 static u64 f_comp_by_class(u64 go, const char* cls, u32 max_comp) {
     u32 cnt = f_r4(go + 0x30);
@@ -461,7 +492,7 @@ static u64 f_find_go(u64 gom, const char* want) {
             unsigned link_off = dir ? 0x00u : 0x08u;
             u64 node = 0;
             if (!f_link(head, link_off, &node)) continue;
-            for (int step = 0; step < 8192 && f_ok(node) && node != head; step++) {
+            for (int step = 0; step < F_GOM_WALK_CAP && f_ok(node) && node != head; step++) {
                 u64 go = 0;
                 if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
                     char nm[64];
@@ -498,7 +529,7 @@ static u64 f_find_go_by_class(u64 gom, const char* cls, u64* out_comp) {
         if (!f_r8_ok(gom + list_off[li], &head) || !f_ok(head)) continue;
         u64 node = 0;
         if (!f_link(head, 0x08u, &node)) continue;
-        for (int step = 0; step < 8192 && f_ok(node) && node != head; step++) {
+        for (int step = 0; step < F_GOM_WALK_CAP && f_ok(node) && node != head; step++) {
             u64 go = 0;
             if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
                 u64 comp = f_comp_by_class(go, cls, 96);
@@ -530,6 +561,57 @@ static u64 f_find_component(u64 go, const char* cls) {
             if (f_ok(p18)) mono = f_r8(p18);
         }
         if (f_ok(mono) && f_cls_is(mono, cls)) return mono;
+    }
+    return 0;
+}
+
+/* Il2CppClass pointer of the component we resolved. Unity keeps class structs
+   alive for the whole process, so this is a stable identity token: comparing it
+   is one 8-byte read, where the old path needed native->managed->klass->name->strcmp
+   and failed outright when the name page was unreadable. */
+static u64 s_ue_klass;
+static u32 s_ue_klass_misses;
+
+/* The GameObject component array is an array of { Il2CppClass* type; void* comp; }.
+   Matching on the type pointer identifies a component in ONE read, with no managed
+   dereference and no class-name lookup — the exact hops that were failing. */
+static u64 f_comp_by_klass(u64 go, u64 klass, u32 max_comp) {
+    u32 cnt = f_r4(go + 0x30);
+    if (cnt == 0 || cnt > 512) return 0;
+    u64 arr = f_r8(go + 0x20);
+    if (!f_ok(arr)) return 0;
+    u32 lim = (cnt < max_comp) ? cnt : max_comp;
+    for (u32 i = 0; i < lim; i++) {
+        u64 ent = arr + (u64)i * 16ull;
+        u64 type = 0, comp = 0;
+        if (!f_r8_ok(ent, &type) || (type & ~7ull) != klass) continue;
+        if (!f_r8_ok(ent + 0x08, &comp) || !f_ok(comp)) continue;
+        return comp;
+    }
+    return 0;
+}
+
+/* Same, but walks the GameObjectManager list looking for the owning object. */
+static u64 f_find_go_by_klass(u64 gom, u64 klass, u64* out_comp) {
+    static const unsigned list_off[3] = { 0x18, 0x08, 0x28 };
+    if (out_comp) *out_comp = 0;
+    if (!klass) return 0;
+    for (int li = 0; li < 3; li++) {
+        u64 head = 0;
+        if (!f_r8_ok(gom + list_off[li], &head) || !f_ok(head)) continue;
+        u64 node = 0;
+        if (!f_link(head, 0x08u, &node)) continue;
+        for (int step = 0; step < F_GOM_WALK_CAP && f_ok(node) && node != head; step++) {
+            u64 go = 0;
+            if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
+                u64 comp = f_comp_by_klass(go, klass, 96);
+                if (comp) { if (out_comp) *out_comp = comp; return go; }
+            }
+            u64 next = 0;
+            if (!f_link(node, 0x08u, &next)) break;
+            if (next == node) break;
+            node = next;
+        }
     }
     return 0;
 }
@@ -649,6 +731,16 @@ static int s_local_id;
 static u64 s_local_srv_model, s_local_sim_model;
 static u32 s_resolve_fail;
 static u32 s_frame_counter;
+
+/* One-read liveness check for the cached chain. Returns 1 when the component we
+   resolved last time is still the same class — no list walk, no name read. */
+static int f_chain_alive(void) {
+    if (!s_ue_klass || !f_ok(s_ue)) return 0;
+    u64 k = 0;
+    if (!f_r8_ok(s_ue, &k)) return 0;
+    return (k & ~7ull) == s_ue_klass;
+}
+
 
 static int f_is_valid_be_updater(u64 cand, u64 bm, u64 be) {
     if (!f_ok(cand)) return 0;
@@ -775,7 +867,60 @@ typedef struct {
 } f_gom_diag_t;
 static volatile f_gom_diag_t g_gom_diag = { "GOMDIAG" };
 
+
+/* Walk the GameObjectManager list and record what it actually contains.
+   Called from every failure path: without it a report cannot distinguish
+   "object absent" from "search stopped early". */
+static void f_gom_census(void)
+{
+        static const unsigned loff[3] = { 0x18, 0x08, 0x28 };
+        int sidx = 0;
+        for (int li = 0; li < 3; li++) {
+            u64 hd = 0;
+            if (!f_r8_ok(s_gom + loff[li], &hd) || !f_ok(hd)) continue;
+            g_gom_diag.heads[li] = hd;
+            u64 nd = 0;
+            if (!f_link(hd, 0x08u, &nd) || !f_ok(nd)) continue;
+            g_gom_diag.first_nodes[li] = nd;
+            g_gom_diag.first_gos[li] = f_r8(nd + 0x10);
+            u32 stp = 0, nok = 0, ue_hits = 0, br_hits = 0;
+            u64 cur = nd;
+            for (; stp < F_GOM_WALK_CAP && f_ok(cur) && cur != hd; stp++) {
+                u64 go = 0;
+                if (f_r8_ok(cur + 0x10, &go) && f_ok(go)) {
+                    char nm[32];
+                    if (f_go_name(go, nm, sizeof(nm))) {
+                        nok++;
+                        if (f_strstr(nm, "UnityEntry")) ue_hits++;
+                        if (f_strstr(nm, "[Entry]")) br_hits++;
+                        if (sidx < 24) {
+                            for (int c = 0; c < 31; c++) { g_gom_diag.samples[sidx][c] = nm[c]; if (!nm[c]) break; }
+                            g_gom_diag.samples[sidx][31] = 0;
+                            sidx++;
+                        }
+                        if (li == 0) fdiag_note_name(go, nm);
+                    }
+                }
+                u64 nxt = 0;
+                if (!f_link(cur, 0x08u, &nxt)) { fdiag_note_truncated(li); break; }
+                if (nxt == cur) break;
+                cur = nxt;
+            }
+            g_gom_diag.steps[li] = stp;
+            g_gom_diag.names_ok[li] = nok;
+            g_gom_diag.match_ue = ue_hits;
+            g_gom_diag.match_br = br_hits;
+            fdiag_set_list(li, hd, stp, nok, ue_hits, br_hits);
+        }
+    }
+
 static u64 f_resolve_chain(void) {
+    /* Steady state: the component we resolved is still the same class, so the
+       chain is unchanged. One read instead of a 19k-node walk. */
+    if (s_ue_klass && s_world_ent && f_chain_alive()) {
+        s_ue_klass_misses = 0;
+        return s_world_ent;
+    }
     if (s_resolve_fail > 0) { s_resolve_fail--; return 0; }
     if (!s_mod_up) s_mod_up = f_mod("unityplayer.dll");
     if (!s_mod_ga) s_mod_ga = f_mod("gameassembly.dll");
@@ -806,7 +951,18 @@ static u64 f_resolve_chain(void) {
         s_ue = 0; s_ue_go = 0; s_world_ent = 0; s_battle_ent = 0; s_battle_model = 0;
         s_battle_updater = 0; s_battle_ent_updater = 0;
         s_local_id = 0; s_local_srv_model = 0; s_local_sim_model = 0;
-        s_ue_go = f_find_go(s_gom, "UnityEntry");
+        /* If we already learned the class pointer this session, identify by it:
+           one read per component, no names, immune to unreadable name pages. */
+        if (s_ue_klass) {
+            u64 comp = 0;
+            u64 go = f_find_go_by_klass(s_gom, s_ue_klass, &comp);
+            if (go && comp) {
+                s_ue_go = go;
+                s_ue = comp;
+                fdiag_set_flag(FDIAG_FLAG_UE_BY_KLASS);
+            }
+        }
+        if (!s_ue_go) s_ue_go = f_find_go(s_gom, "UnityEntry");
         if (s_ue_go) fdiag_set_flag(FDIAG_FLAG_UE_BY_NAME);
         if (!s_ue_go) {
             s_ue_go = f_find_go(s_gom, "[Entry]");
@@ -827,46 +983,12 @@ static u64 f_resolve_chain(void) {
             }
         }
         g_gom_diag.ue_go = s_ue_go;
+        /* Census only when this pass is going to fail: the list can exceed 100k
+           nodes, so walking it every pass would burn reads for no benefit. A
+           component miss resets s_ue_go, so the next pass still reports. */
+        if (!s_ue_go) f_gom_census();
+
         if (!s_ue_go) {
-            static const unsigned loff[3] = { 0x18, 0x08, 0x28 };
-            int sidx = 0;
-            for (int li = 0; li < 3; li++) {
-                u64 hd = 0;
-                if (!f_r8_ok(s_gom + loff[li], &hd) || !f_ok(hd)) continue;
-                g_gom_diag.heads[li] = hd;
-                u64 nd = 0;
-                if (!f_link(hd, 0x08u, &nd) || !f_ok(nd)) continue;
-                g_gom_diag.first_nodes[li] = nd;
-                g_gom_diag.first_gos[li] = f_r8(nd + 0x10);
-                u32 stp = 0, nok = 0, ue_hits = 0, br_hits = 0;
-                u64 cur = nd;
-                for (; stp < 8192 && f_ok(cur) && cur != hd; stp++) {
-                    u64 go = 0;
-                    if (f_r8_ok(cur + 0x10, &go) && f_ok(go)) {
-                        char nm[32];
-                        if (f_go_name(go, nm, sizeof(nm))) {
-                            nok++;
-                            if (f_strstr(nm, "UnityEntry")) ue_hits++;
-                            if (f_strstr(nm, "[Entry]")) br_hits++;
-                            if (sidx < 24) {
-                                for (int c = 0; c < 31; c++) { g_gom_diag.samples[sidx][c] = nm[c]; if (!nm[c]) break; }
-                                g_gom_diag.samples[sidx][31] = 0;
-                                sidx++;
-                            }
-                            if (li == 0) fdiag_note_name(go, nm);
-                        }
-                    }
-                    u64 nxt = 0;
-                    if (!f_link(cur, 0x08u, &nxt)) { fdiag_note_truncated(li); break; }
-                    if (nxt == cur) break;
-                    cur = nxt;
-                }
-                g_gom_diag.steps[li] = stp;
-                g_gom_diag.names_ok[li] = nok;
-                g_gom_diag.match_ue = ue_hits;
-                g_gom_diag.match_br = br_hits;
-                fdiag_set_list(li, hd, stp, nok, ue_hits, br_hits);
-            }
             g_gom_diag.last_fail_va = g_ui.rw_last_read_va;
             g_gom_diag.last_pml4e = engine_last_pml4e;
             g_gom_diag.last_walk_stage = (u32)engine_last_walk_stage;
@@ -895,8 +1017,73 @@ static u64 f_resolve_chain(void) {
             return 0;
         }
         if (!s_ue) s_ue = f_find_component(s_ue_go, "UnityEntry");
+        /* The name search is a SUBSTRING match, so it can land on an unrelated
+           object whose name merely contains "UnityEntry". If that object has no
+           UnityEntry component, the name hit was a false positive: fall through
+           to the class scan, which identifies the real owner regardless of name. */
+        if (!s_ue) {
+            u64 go2 = 0, comp2 = 0;
+            go2 = f_find_go_by_class(s_gom, "UnityEntry", &comp2);
+            if (go2 && comp2) {
+                s_ue_go = go2;
+                s_ue = comp2;
+                fdiag_set_flag(FDIAG_FLAG_UE_BY_CLASS);
+            }
+        }
+        /* Learn the class pointer the moment we resolve once. From here on the
+           whole chain is identified by a single 8-byte comparison. */
+        if (s_ue) {
+            u64 k = 0;
+            if (f_r8_ok(s_ue, &k) && f_ok(k & ~7ull)) {
+                s_ue_klass = k & ~7ull;
+                fdiag_set_ue_klass(s_ue_klass, s_mod_ga);
+            }
+        }
+        g_gom_diag.ue_go = s_ue_go;
         g_gom_diag.ue_comp = s_ue;
         if (!s_ue) {
+            if (s_ue_klass) s_ue_klass_misses++;
+            /* Record why the component lookup failed: count/array fields and the
+               classes actually present on the object. */
+            fdiag_probe_reset(s_ue_go);
+            {
+                u64 arr = 0;
+                int have_arr = f_r8_ok(s_ue_go + 0x20, &arr);
+                u32 cnt = f_r4(s_ue_go + 0x30);
+                fdiag_probe_add(0x30, (u64)cnt, have_arr ? "" : "ARR_READ_FAIL");
+                fdiag_probe_add(0x20, arr, "");
+                if (have_arr && f_ok(arr) && cnt > 0 && cnt <= 512) {
+                    u32 lim = cnt < 8u ? cnt : 8u;
+                    for (u32 ci = 0; ci < lim; ci++) {
+                        u64 nc = 0;
+                        char cb[48];
+                        int have = 0;
+                        if (f_r8_ok(arr + (u64)ci * 16ull + 0x08, &nc) && f_ok(nc)) {
+                            u64 mono = f_r8(nc + 0x28) & ~7ull;
+                            if (!f_ok(mono)) {
+                                u64 p18 = f_r8(nc + 0x18) & ~7ull;
+                                if (f_ok(p18)) mono = f_r8(p18);
+                            }
+                            if (f_ok(mono)) {
+                                have = f_cls(mono, cb, sizeof(cb));
+                                if (!have) {
+                                    /* Where does the class name read die? */
+                                    u64 kp = 0, np = 0;
+                                    if (f_r8_ok(mono, &kp)) {
+                                        kp &= ~7ull;
+                                        if (f_ok(kp)) (void)f_r8_ok(kp + 0x10, &np);
+                                    }
+                                    fdiag_probe_add(0x100u + ci, mono, "");
+                                    fdiag_probe_detail(0x100u + ci, kp, np);
+                                    continue;
+                                }
+                            }
+                        }
+                        fdiag_probe_add(0x100u + ci, nc, have ? cb : "");
+                    }
+                }
+            }
+            f_gom_census();
             s_ue_go = 0;
             g_ui.diag_chain_stage = 2;
             f_strcpy(g_ui.diag_chain_status, "UnityEntry GO found | Waiting for component");

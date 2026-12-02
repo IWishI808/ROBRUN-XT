@@ -57,6 +57,7 @@
 #define FDIAG_FLAG_UE_BY_NAME       (1u << 9)         /* resolved via name match */
 #define FDIAG_FLAG_GM_BY_STRUCTURE  (1u << 10)        /* GameModel accepted via BattleModel */
 #define FDIAG_FLAG_BM_BY_STRUCTURE  (1u << 11)        /* BattleModel accepted via children */
+#define FDIAG_FLAG_UE_BY_KLASS      (1u << 12)        /* resolved via Il2CppClass pointer */
 
 typedef struct
 {
@@ -117,6 +118,10 @@ typedef struct
     /* Chain probe: what the Game object actually holds. Populated only while
        the resolver is stuck waiting for GameModel, so the operator can tell
        "not in a match" apart from "offset moved". */
+    /* Il2CppClass identity learned at runtime. klass_rva is keyed by the
+       GameAssembly build, so a future build can be seeded without a name walk. */
+    uint64_t ue_klass;
+    uint64_t ue_klass_rva;
     uint64_t game_obj;
     uint32_t probe_count;
     uint32_t probe_reserved;
@@ -150,6 +155,7 @@ void fdiag_set_resolved(uint64_t ue_go, uint64_t ue_comp, uint64_t cam);
 void fdiag_set_verdict(uint32_t verdict);
 void fdiag_note_truncated(int list_index);
 void fdiag_set_flag(uint32_t flag);
+void fdiag_set_ue_klass(uint64_t klass, uint64_t gameassembly_base);
 void fdiag_probe_reset(uint64_t game_obj);
 void fdiag_probe_add(uint32_t off, uint64_t ptr, const char* cls);
 void fdiag_probe_detail(uint32_t off, uint64_t klass_ptr, uint64_t name_ptr);
@@ -159,6 +165,9 @@ const char* fdiag_last_path(void);
 
 /* ---- shared helpers (host tests use them too) ---- */
 uint32_t fdiag_fnv1a(const void* data, uint32_t len);
+/* 1 when `s` looks like an IL2CPP class name (printable ASCII, 1..47 chars).
+   Used to reject reads that landed on garbage so they are never cached. */
+int fdiag_name_plausible(const char* s);
 uint32_t fdiag_checksum(const fdiag_record_t* rec);
 
 #if defined(FDIAG_HOST_TEST)

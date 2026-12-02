@@ -171,6 +171,19 @@ int main(void) {
         CHECK(robrun_is_valid_pe_download(fake_pe, 100 /* too small */) == 0);
     }
 
+    /* 8. Host cleanup decision policy:
+     *    - If a stale mpnotify host has out_self_cr3 == 0 (e.g. failed early with
+     *      ROBRUN_STATUS_NO_MUTEX or ROBRUN_STATUS_NO_DEVICE), it owns no raw PML4
+     *      identity entry and can be terminated immediately.
+     *    - If out_self_cr3 != 0 and slot is in [10, 255], it requires unmapping the
+     *      PML4 slot before termination. */
+    {
+        CHECK(robrun_host_needs_pml4_unmap(0ull, 0ull) == 0);
+        CHECK(robrun_host_needs_pml4_unmap(0ull, 0x2DAB00000000ull) == 0);
+        CHECK(robrun_host_needs_pml4_unmap(0xD87A2B000ull, 0ull) == 0);
+        CHECK(robrun_host_needs_pml4_unmap(0xD87A2B000ull, 0x2DAB00000000ull) == 1);
+    }
+
     if (g_failures == 0) printf("ALL TESTS PASSED\n");
     else printf("%d FAILURE(S)\n", g_failures);
     return g_failures != 0;

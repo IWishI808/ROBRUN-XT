@@ -119,5 +119,44 @@ int main(void) {
         CHECK(pa == FRAME_B + 0x80);
     }
 
+    /* ---- 12. Transition / prototype PTEs (bit 0 == 0, bit 11 == 1, bit 10 == 0) ---- */
+    {
+        /* When Windows moves a clean active working-set page to the standby/transition
+           list, PTE bit 0 (Valid) is cleared to 0, bit 11 (Transition) is set to 1, and
+           bit 10 (Prototype) is 0. Bits [51:12] still hold the exact physical page frame
+           in RAM (e.g. 0x9370D6880). Both engine_walk and engine_walk_cached must resolve
+           transition PTEs at level 4 while still rejecting prototype PTEs (bit 10 == 1)
+           and pagefile/demand-zero PTEs (bit 11 == 0). */
+        uint64_t saved = phys_get64(&m, PT_PHYS + 8 * A_PT_BASE);
+        uint64_t pa2 = 0;
+
+        /* Transition PTE: bit 0 = 0, bit 11 = 1 (0x800), bit 10 = 0 -> must resolve */
+        phys_put64(&m, PT_PHYS + 8 * A_PT_BASE, FRAME_A | 0x880ull);
+        CHECK(engine_walk(&ctx, &ops, cr3, VA_A_4K(0, 0x123), &pa2) == ENGINE_OK);
+        CHECK(pa2 == FRAME_A + 0x123);
+
+        /* Prototype PTE: bit 0 = 0, bit 11 = 1, bit 10 = 1 (0xC00) -> must reject */
+        phys_put64(&m, PT_PHYS + 8 * A_PT_BASE, FRAME_A | 0xC80ull);
+        CHECK(engine_walk(&ctx, &ops, cr3, VA_A_4K(0, 0x123), &pa2) == ENGINE_ERR_NOTPRES);
+
+        /*Cached walk must also resolve transition PTEs and reject prototype PTEs */
+        engine_ctx c3; engine_ctx_init(&c3);
+        c3.pml4_base2 = synth_cr3_a_masked();
+        for (unsigned i = 0; i < 512; i++)
+            c3.cached_pml4[i] = phys_get64(&m, PML4_PHYS + 8 * i);
+        engine_cache cache3; engine_cache_init(&cache3);
+        phys_put64(&m, PT_PHYS + 8 * A_PT_BASE, FRAME_A | 0x880ull);
+        CHECK(engine_walk_cached(&c3, &ops, &cache3, synth_cr3_a_masked(),
+                                 VA_A_4K(0, 0x123), &pa2) == ENGINE_OK);
+        CHECK(pa2 == FRAME_A + 0x123);
+
+        engine_cache_init(&cache3);
+        phys_put64(&m, PT_PHYS + 8 * A_PT_BASE, FRAME_A | 0xC80ull);
+        CHECK(engine_walk_cached(&c3, &ops, &cache3, synth_cr3_a_masked(),
+                                 VA_A_4K(0, 0x123), &pa2) == ENGINE_ERR_NOTPRES);
+
+        phys_put64(&m, PT_PHYS + 8 * A_PT_BASE, saved);
+    }
+
     TEST_RESULT();
 }

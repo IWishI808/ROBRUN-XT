@@ -1219,14 +1219,10 @@ static u64 gui_thread(void* unused) {
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
 
-    SDL_DisplayMode dm;
-    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w >= 640 && dm.h >= 480) {
-        g_screen_w = dm.w;
-        g_screen_h = dm.h;
-    }
+    overlay_pick_primary_bounds(&g_screen_x, &g_screen_y, &g_screen_w, &g_screen_h);
 
-    SDL_Window* window = SDL_CreateWindow("Menu", SDL_WINDOWPOS_CENTERED,
-                                          SDL_WINDOWPOS_CENTERED, g_screen_w, g_screen_h,
+    SDL_Window* window = SDL_CreateWindow("Menu", g_screen_x,
+                                          g_screen_y, g_screen_w, g_screen_h,
                                           SDL_WINDOW_BORDERLESS |
                                           SDL_WINDOW_ALWAYS_ON_TOP |
                                           SDL_WINDOW_SKIP_TASKBAR |
@@ -1238,6 +1234,7 @@ static u64 gui_thread(void* unused) {
         SDL_Quit();
         return 0;
     }
+    g_sdl_window = window;
     gui_stage(30);
 
     rr_ui_init_defaults(&g_ui);
@@ -1307,6 +1304,19 @@ static u64 gui_thread(void* unused) {
 
         /* Refresh camera matrices every render frame for ultra-smooth 240+ Hz ESP & Aimbot;
            run world/actor collection every 2nd frame */
+        payload_target_watch(now_ticks);
+        if (!g_tgt_cr3) {
+            if (!g_overlay_window_hidden) {
+                g_m.open_combo_id = 0;
+                g_m.open_pal_id = 0;
+                overlay_hide_window();
+            }
+            SDL_Delay(50);
+            continue;
+        }
+        if (g_overlay_window_hidden) {
+            overlay_set_menu_visible(g_ui.menu_open);
+        }
         feat_refresh_camera();
         if ((frame & 1) == 0) feat_tick();
         if ((frame & 63) == 0) overlay_force_topmost();

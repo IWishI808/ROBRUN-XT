@@ -236,5 +236,39 @@ int main(void) {
         CHECK(m.map_calls == maps_before + 2);
     }
 
+    /* ---- 12. Re-attaching after identity page map installation must preserve single 1:1 window ---- */
+    {
+        /* On machines with MMIO/PCIe holes (e.g. 64 GB RAM with top physical RAM at 68 GB),
+           get_true_mm_runs() populates ctx.ranges with multiple discontinuous Mm runs.
+           Once engine_install_identity_page_map() installs the contiguous 1 GiB-page window
+           covering [0 .. identity_size), every physical access inside identity_size must hit
+           the zero-IOCTL fast path (even if an address is not inside one of the earlier
+           bootstrap ranges), and target rebind / PML4 cache refresh must never clobber
+           ctx.range_count = 1 or ctx.ranges[0].size = ctx.identity_size. */
+        engine_ctx rctx; engine_ctx_init(&rctx);
+        rctx.phys_upper = PHYS_SIZE;
+        rctx.range_count = 2;
+        rctx.ranges[0].base = 0;
+        rctx.ranges[0].size = 0x100000;
+        rctx.ranges[1].base = 0x300000;
+        rctx.ranges[1].size = 0x100000;
+
+        CHECK(engine_install_identity_page_map(&rctx, &ops, PML4_PHYS) == ENGINE_OK);
+        CHECK(rctx.range_count == 1);
+        CHECK(rctx.ranges[0].base == 0);
+        CHECK(rctx.ranges[0].size == rctx.identity_size);
+
+        m.views[0].view_base = rctx.identity_va;
+        m.views[0].phys = 0;
+        m.views[0].bytes = rctx.identity_size;
+        m.views[0].live = 1;
+
+        /* FRAME_A (0x200000) was outside the old 2-range table, but inside identity_size */
+        maps_before = m.map_calls;
+        CHECK(engine_phys_copy(&rctx, &ops, FRAME_A + 0x124, &val, 8, 0) == ENGINE_OK);
+        CHECK(val == phys_get64(&m, FRAME_A + 0x124));
+        CHECK(m.map_calls == maps_before); /* 0 IOCTLs */
+    }
+
     TEST_RESULT();
 }

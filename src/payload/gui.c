@@ -31,6 +31,7 @@ extern robrun_params* g_params;
 extern u32 g_ioctl_pairs;
 extern int g_esp_on, g_loot_on;
 extern volatile robrun_params* g_prm;
+extern void payload_target_watch(u32 now_ms);
 
 void feat_tick(void);
 void feat_refresh_camera(void);
@@ -95,6 +96,9 @@ static void set_status(const char* s) {
 
 static SDL_Renderer* g_renderer;
 static SDL_Texture*  g_font_tex;
+static SDL_Window*   g_sdl_window;
+static int           g_screen_x = 0;
+static int           g_screen_y = 0;
 static int           g_screen_w = 1920;
 static int           g_screen_h = 1080;
 
@@ -112,12 +116,130 @@ static int (*g_set_window_display_affinity)(u64, u32);
 static int (*g_register_hotkey)(u64, int, u32, u32);
 static int (*g_unregister_hotkey)(u64, int);
 static short (*g_get_async_key_state)(int);
+static u64 (*g_find_window_a)(const char*, const char*);
+static int (*g_get_window_rect)(u64, int*);
+static int (*g_get_client_rect)(u64, int*);
+static int (*g_client_to_screen)(u64, int*);
+static int (*g_is_iconic)(u64);
 static int g_streamer_applied = 0;
+static int g_overlay_window_hidden = 0;
+
+/* Find the primary monitor (whose virtual desktop origin is 0,0) and return
+   its bounds so multi-monitor systems with portrait side monitors (e.g.
+   DISPLAY1/2 at negative coords and DISPLAY3 primary at 0,0) always spawn
+   on the primary monitor by default. */
+static void overlay_pick_primary_bounds(int* out_x, int* out_y, int* out_w, int* out_h) {
+    int num = SDL_GetNumVideoDisplays();
+    SDL_Rect best = { 0, 0, 1920, 1080 };
+    int have_best = 0;
+    for (int i = 0; i < num; i++) {
+        SDL_Rect b = { 0, 0, 0, 0 };
+        if (SDL_GetDisplayBounds(i, &b) == 0 && b.w >= 640 && b.h >= 480) {
+            if (b.x == 0 && b.y == 0) {
+                best = b;
+                have_best = 1;
+                break;
+            }
+            if (!have_best) {
+                best = b;
+                have_best = 1;
+            }
+        }
+    }
+    if (!have_best) {
+        SDL_DisplayMode dm;
+        if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w >= 640 && dm.h >= 480) {
+            best.w = dm.w;
+            best.h = dm.h;
+        }
+    }
+    *out_x = best.x;
+    *out_y = best.y;
+    *out_w = best.w;
+    *out_h = best.h;
+}
+
+/* Query the live ROB RUN game window (UnityWndClass) client area in virtual
+   screen coordinates and resize/reposition our overlay if the game moved to
+   another monitor or changed resolution. */
+static void overlay_sync_target_bounds(void) {
+    int want_x = g_screen_x, want_y = g_screen_y;
+    int want_w = g_screen_w, want_h = g_screen_h;
+    int got_game_rect = 0;
+
+    if (g_find_window_a) {
+        u64 game_hwnd = g_find_window_a("UnityWndClass", "ROB RUN");
+        if (!game_hwnd) game_hwnd = g_find_window_a("UnityWndClass", 0);
+        if (game_hwnd && (!g_is_iconic || !g_is_iconic(game_hwnd))) {
+            int crect[4] = { 0, 0, 0, 0 };
+            int pt[2] = { 0, 0 };
+            if (g_get_client_rect && g_client_to_screen &&
+                g_get_client_rect(game_hwnd, crect) &&
+                g_client_to_screen(game_hwnd, pt)) {
+                int cw = crect[2] - crect[0];
+                int ch = crect[3] - crect[1];
+                if (cw >= 640 && ch >= 480) {
+                    want_x = pt[0];
+                    want_y = pt[1];
+                    want_w = cw;
+                    want_h = ch;
+                    got_game_rect = 1;
+                }
+            }
+            if (!got_game_rect && g_get_window_rect) {
+                int wrect[4] = { 0, 0, 0, 0 };
+                if (g_get_window_rect(game_hwnd, wrect)) {
+                    int ww = wrect[2] - wrect[0];
+                    int wh = wrect[3] - wrect[1];
+                    if (ww >= 640 && wh >= 480) {
+                        want_x = wrect[0];
+                        want_y = wrect[1];
+                        want_w = ww;
+                        want_h = wh;
+                        got_game_rect = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!got_game_rect) {
+        overlay_pick_primary_bounds(&want_x, &want_y, &want_w, &want_h);
+    }
+
+    if (want_x != g_screen_x || want_y != g_screen_y ||
+        want_w != g_screen_w || want_h != g_screen_h) {
+        int size_changed = (want_w != g_screen_w || want_h != g_screen_h);
+        g_screen_x = want_x;
+        g_screen_y = want_y;
+        g_screen_w = want_w;
+        g_screen_h = want_h;
+        if (g_sdl_window) {
+            if (size_changed)
+                SDL_SetWindowSize(g_sdl_window, g_screen_w, g_screen_h);
+            SDL_SetWindowPosition(g_sdl_window, g_screen_x, g_screen_y);
+        }
+    }
+}
 
 static void overlay_force_topmost(void) {
+    if (!g_overlay_hwnd || !g_set_window_pos || !g_tgt_cr3) return;
+    overlay_sync_target_bounds();
+    /* HWND_TOPMOST = -1, SWP_NOACTIVATE|SWP_SHOWWINDOW = 0x0050 */
+    g_set_window_pos(g_overlay_hwnd, -1ll, g_screen_x, g_screen_y,
+                     g_screen_w, g_screen_h, 0x0050u);
+    g_overlay_window_hidden = 0;
+}
+
+static void overlay_hide_window(void) {
     if (!g_overlay_hwnd || !g_set_window_pos) return;
-    /* HWND_TOPMOST = -1, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW = 0x0053 */
-    g_set_window_pos(g_overlay_hwnd, -1ll, 0, 0, 0, 0, 0x0053u);
+    if (g_get_exstyle && g_set_exstyle) {
+        long long style = g_get_exstyle(g_overlay_hwnd, -20);
+        g_set_exstyle(g_overlay_hwnd, -20, style | 0x20ull); /* WS_EX_TRANSPARENT */
+    }
+    /* SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_HIDEWINDOW = 0x0097 */
+    g_set_window_pos(g_overlay_hwnd, 0ll, 0, 0, 0, 0, 0x0097u);
+    g_overlay_window_hidden = 1;
 }
 
 static void overlay_set_menu_visible(int visible) {
@@ -168,6 +290,7 @@ static void overlay_message_hook(void* userdata, void* hwnd, unsigned int messag
                                  u64 wparam, long long lparam) {
     (void)userdata; (void)hwnd; (void)lparam;
     if (message == 0x0312) {
+        if (!g_tgt_cr3) return;
         if (wparam == RR_HOTKEY_INSERT || wparam == RR_HOTKEY_MENU) {
             overlay_toggle_menu_debounced();
         } else if (wparam == RR_HOTKEY_ESP) {
@@ -196,6 +319,11 @@ static int overlay_window_setup(SDL_Window* window) {
     typedef int (*fn_SetWindowDisplayAffinity)(u64, u32);
     typedef int (*fn_SetWindowPos)(u64, long long, int, int, int, int, u32);
     typedef short (*fn_GetAsyncKeyState)(int);
+    typedef u64 (*fn_FindWindowA)(const char*, const char*);
+    typedef int (*fn_GetWindowRect)(u64, int*);
+    typedef int (*fn_GetClientRect)(u64, int*);
+    typedef int (*fn_ClientToScreen)(u64, int*);
+    typedef int (*fn_IsIconic)(u64);
 
     u64 user32 = find_module("user32.dll");
     g_get_exstyle = (fn_GetWindowLongPtrW)resolve(user32, "GetWindowLongPtrW");
@@ -208,6 +336,11 @@ static int overlay_window_setup(SDL_Window* window) {
     g_set_window_display_affinity = (fn_SetWindowDisplayAffinity)
         resolve(user32, "SetWindowDisplayAffinity");
     g_get_async_key_state = (fn_GetAsyncKeyState)resolve(user32, "GetAsyncKeyState");
+    g_find_window_a = (fn_FindWindowA)resolve(user32, "FindWindowA");
+    g_get_window_rect = (fn_GetWindowRect)resolve(user32, "GetWindowRect");
+    g_get_client_rect = (fn_GetClientRect)resolve(user32, "GetClientRect");
+    g_client_to_screen = (fn_ClientToScreen)resolve(user32, "ClientToScreen");
+    g_is_iconic = (fn_IsIconic)resolve(user32, "IsIconic");
 
     g_overlay_hwnd = (u64)wm.info.win.window;
     if (!g_get_exstyle || !g_set_exstyle || !set_layered)

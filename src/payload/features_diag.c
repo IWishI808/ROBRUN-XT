@@ -50,6 +50,18 @@ uint32_t fdiag_fnv1a(const void* data, uint32_t len)
     return h;
 }
 
+int fdiag_name_plausible(const char* s)
+{
+    int n = 0;
+    if (!s) return 0;
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (n >= 47) return 0;
+        if (c < 0x20 || c > 0x7E) return 0;
+    }
+    return n > 0;
+}
+
 uint32_t fdiag_checksum(const fdiag_record_t* rec)
 {
     /* Copy is avoided: the checksum is defined over the record with the
@@ -110,6 +122,9 @@ void fdiag_note_read_fail(uint64_t va, uint32_t stage, uint32_t err, uint64_t cr
 
 void fdiag_chain_begin(void)
 {
+    /* A verdict from a previous pass (or a previous game session) must not
+       survive: a stale NO_MODULES next to live module bases misled the audit. */
+    g_rec.verdict = FDIAG_VERDICT_UNKNOWN;
     g_rec.list_nodes[0] = g_rec.list_nodes[1] = g_rec.list_nodes[2] = 0;
     g_rec.list_names[0] = g_rec.list_names[1] = g_rec.list_names[2] = 0;
     g_rec.list_ue_match = 0;
@@ -194,6 +209,15 @@ void fdiag_note_truncated(int list_index)
 void fdiag_set_flag(uint32_t flag)
 {
     g_rec.diag_flags |= flag;
+}
+
+void fdiag_set_ue_klass(uint64_t klass, uint64_t gameassembly_base)
+{
+    g_rec.ue_klass = klass;
+    /* RVA is what stays valid across launches: module bases move with ASLR,
+       class structs do not move relative to their image. */
+    g_rec.ue_klass_rva = (klass && gameassembly_base && klass > gameassembly_base)
+        ? (klass - gameassembly_base) : 0;
 }
 
 void fdiag_probe_reset(uint64_t game_obj)

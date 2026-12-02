@@ -21,6 +21,9 @@ int main(void) {
     CHECK(offsetof(asio2_map_req, object) == 0x20);
     CHECK(offsetof(robrun_params, reserved2) == 20);
     CHECK(offsetof(robrun_params, marker_va) == 24);
+    CHECK(offsetof(robrun_params, out_reattach_count) == 0x550 + 60 * sizeof(wchar_t));
+    CHECK(offsetof(robrun_params, out_target_active) == offsetof(robrun_params, out_reattach_count) + 4);
+    CHECK(sizeof(robrun_params) == offsetof(robrun_params, out_target_active) + 4);
 
     /* 2. Serialize the captured seq 3679 map request */
     asio2_map_req r;

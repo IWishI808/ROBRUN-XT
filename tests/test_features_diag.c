@@ -59,10 +59,12 @@ static void test_layout(void)
     CHECK(offsetof(fdiag_record_t, name_count)   == 160);
     CHECK(offsetof(fdiag_record_t, fails)        == 184);
     CHECK(offsetof(fdiag_record_t, names)        == 184 + 64 * 32);
-    CHECK(offsetof(fdiag_record_t, game_obj)    == 184 + 64 * 32 + 96 * 64);
-    CHECK(offsetof(fdiag_record_t, probe_count) == 184 + 64 * 32 + 96 * 64 + 8);
-    CHECK(offsetof(fdiag_record_t, probe)       == 184 + 64 * 32 + 96 * 64 + 16);
-    CHECK(sizeof(fdiag_record_t) == 184 + 64 * 32 + 96 * 64 + 16 + FDIAG_PROBE_SLOTS * 72);
+    CHECK(offsetof(fdiag_record_t, ue_klass)     == 184 + 64 * 32 + 96 * 64);
+    CHECK(offsetof(fdiag_record_t, ue_klass_rva) == 184 + 64 * 32 + 96 * 64 + 8);
+    CHECK(offsetof(fdiag_record_t, game_obj)     == 184 + 64 * 32 + 96 * 64 + 16);
+    CHECK(offsetof(fdiag_record_t, probe_count)  == 184 + 64 * 32 + 96 * 64 + 24);
+    CHECK(offsetof(fdiag_record_t, probe)        == 184 + 64 * 32 + 96 * 64 + 32);
+    CHECK(sizeof(fdiag_record_t) == 184 + 64 * 32 + 96 * 64 + 32 + FDIAG_PROBE_SLOTS * 72);
 
     /* the host reader must never need to guess: size is recorded in-band */
     fdiag_set_mm_runs(5);
@@ -135,21 +137,54 @@ static void test_names(void)
     CHECK(g_rec_name(2)->name[FDIAG_NAME_LEN - 1] == 0);
 }
 
-static void test_verdict_kept(void)
+static void test_verdict_reset(void)
 {
+    /* A verdict must not outlive the chain pass that produced it: a stale
+       NO_MODULES sitting next to live module bases sent a live audit down the
+       wrong path. Every new pass starts from UNKNOWN and re-earns its verdict. */
     fdiag_reset();
     fdiag_set_verdict(FDIAG_VERDICT_ENTRY_ABSENT);
-    fdiag_chain_begin();                     /* must not clobber the verdict */
-    CHECK(g_rec_verdict() == FDIAG_VERDICT_ENTRY_ABSENT);
+    fdiag_chain_begin();
+    CHECK(g_rec_verdict() == FDIAG_VERDICT_UNKNOWN);
+
+    /* and the new pass can then set its own verdict */
+    fdiag_set_verdict(FDIAG_VERDICT_OK);
+    CHECK(g_rec_verdict() == FDIAG_VERDICT_OK);
+}
+
+static void test_name_plausible(void)
+{
+    /* Real class names pass. */
+    CHECK(fdiag_name_plausible("UnityEntry") == 1);
+    CHECK(fdiag_name_plausible("BattleEntitiesUpdater") == 1);
+    CHECK(fdiag_name_plausible("List`1") == 1);
+    CHECK(fdiag_name_plausible("Text (TMP)") == 1);
+
+    /* Garbage from a stale/garbage read must be rejected so it is never cached.
+       This is the exact failure that poisoned the class cache and made a live
+       chain report "UnityEntry not found" mid-session. */
+    CHECK(fdiag_name_plausible("") == 0);
+    CHECK(fdiag_name_plausible(NULL) == 0);
+    CHECK(fdiag_name_plausible("\x01\x02\x03") == 0);
+    CHECK(fdiag_name_plausible("\xeb\xd7\x35\xae\x1a") == 0);      /* high-bit bytes */
+    CHECK(fdiag_name_plausible("\x00") == 0);
+
+    char longname[64];
+    memset(longname, 'A', sizeof(longname));
+    longname[sizeof(longname) - 1] = 0;
+    CHECK(fdiag_name_plausible(longname) == 0);   /* >= 48 chars: not a name */
+    longname[47] = 0;
+    CHECK(fdiag_name_plausible(longname) == 1);
 }
 
 int main(void)
 {
+    test_name_plausible();
     test_layout();
     test_fail_collapse();
     test_fail_ring();
     test_names();
-    test_verdict_kept();
+    test_verdict_reset();
     remove("robrun_diag.bin");
 
     if (g_failed) { printf("%d check(s) failed\n", g_failed); return 1; }
