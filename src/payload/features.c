@@ -668,8 +668,8 @@ static float s_cam_tan_half_fov = 0.57735f;
 
 static u64 f_find_main_camera_native(u64 gom) {
     if (!f_ok(gom) || !s_mod_up) return 0;
-    u32 cam_type_base  = f_r4(s_mod_up + 0x21150C0);
-    u32 cam_type_count = f_r4(s_mod_up + 0x21150C4);
+    u32 cam_type_base  = f_r4(s_mod_up + 0x215C080);
+    u32 cam_type_count = f_r4(s_mod_up + 0x215C084);
     if (cam_type_count == 0 || cam_type_count > 64) return 0;
 
     u64 buckets = f_r8(gom + 0x00);
@@ -976,7 +976,7 @@ static u64 f_resolve_chain(void) {
         return 0;
     }
 
-    s_gom = f_r8(s_mod_up + 0x2230768);
+    s_gom = f_r8(s_mod_up + 0x2277BB8);
     g_gom_diag.gom = s_gom;
     fdiag_set_modules(s_mod_up, s_mod_ga, s_gom);
     f_meta_bind_klasses();

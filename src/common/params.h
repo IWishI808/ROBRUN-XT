@@ -47,7 +47,11 @@ typedef struct robrun_params {
     uint32_t ram_range_count;    /* valid physical RAM ranges (from firmware map) */
     uint32_t reserved3;
     struct { uint64_t base; uint64_t size; } ram_ranges[64];
+#ifdef _WIN32
     wchar_t  target_name[60];    /* target process image name */
+#else
+    uint16_t target_name[60];    /* UTF-16LE (matches Windows wchar_t) */
+#endif
     /* output area (filled by the payload) */
     uint32_t out_status;
     uint32_t out_read_crc;       /* CRC32 of the data read from the target */
