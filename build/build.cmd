@@ -13,11 +13,11 @@ echo === SDL2 ===
 if errorlevel 1 (echo SDL2_BUILD_FAIL & exit /b 1)
 
 echo === payload ===
-cl /nologo /c /O2 /Oi- /GS- /D_CRT_SECURE_NO_WARNINGS /DSDL_STATIC_LIB /Ithird_party\SDL2-2.30.10\include src\payload\payload_main.c src\common\engine_core.c
+cl /nologo /c /O2 /Oi- /GS- /D_CRT_SECURE_NO_WARNINGS /DSDL_STATIC_LIB /Ithird_party\SDL2-2.30.10\include src\payload\payload_main.c src\payload\features_diag.c src\common\engine_core.c
 if errorlevel 1 (echo PAYLOAD_COMPILE_FAIL & exit /b 1)
 ml64 /nologo /c /Fo chkstk.obj src\common\chkstk.asm
 if errorlevel 1 (echo PAYLOAD_ASM_FAIL & exit /b 1)
-link /nologo /NODEFAULTLIB /ENTRY:mainCRTStartup /SUBSYSTEM:NATIVE /BASE:0x180000000 /DYNAMICBASE:NO /OUT:out\RR-EXT.exe payload_main.obj engine_core.obj chkstk.obj third_party\SDL2-2.30.10\lib\x64\SDL2-static.lib libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib user32.lib gdi32.lib winmm.lib imm32.lib ole32.lib oleaut32.lib version.lib setupapi.lib advapi32.lib uuid.lib shell32.lib
+link /nologo /NODEFAULTLIB /ENTRY:mainCRTStartup /SUBSYSTEM:NATIVE /BASE:0x180000000 /DYNAMICBASE:NO /OUT:out\RR-EXT.exe payload_main.obj features_diag.obj engine_core.obj chkstk.obj third_party\SDL2-2.30.10\lib\x64\SDL2-static.lib libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib user32.lib gdi32.lib winmm.lib imm32.lib ole32.lib oleaut32.lib version.lib setupapi.lib advapi32.lib uuid.lib shell32.lib
 if errorlevel 1 (echo PAYLOAD_LINK_FAIL & exit /b 1)
 
 echo === loader ===

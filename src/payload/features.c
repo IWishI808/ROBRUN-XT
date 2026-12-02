@@ -1,4 +1,5 @@
 #include <stdarg.h>
+#include "features_diag.h"
 /*
  * features.c — external game features & physical memory backend for ROB RUN.
  *
@@ -144,9 +145,14 @@ static int f_r(u64 a, void* buf, u64 n) {
     if (rc == ENGINE_OK) {
         g_ui.rw_read_count++;
         g_ui.rw_last_read_va = a;
+        fdiag_note_read_ok();
         return 1;
     }
     g_ui.rw_read_fail++;
+    /* Record the VA that actually failed, with the walk stage it died at. The
+       legacy g_gom_diag.last_fail_va holds rw_last_read_va, which is only ever
+       set on SUCCESS — that mismatch sent earlier debugging after phantom bugs. */
+    fdiag_note_read_fail(a, (uint32_t)engine_last_walk_stage, (uint32_t)rc, g_tgt_cr3);
     return 0;
 }
 static int f_w(u64 a, const void* buf, u64 n) {
@@ -161,6 +167,24 @@ static int f_w(u64 a, const void* buf, u64 n) {
     return 0;
 }
 static u64 f_r8(u64 a) { u64 v = 0; f_r(a, &v, 8); return v; }
+/* f_r8() cannot tell "read failed" from "the value is zero". Every walk that
+   follows a pointer MUST use these instead: treating a failed link read as a
+   null pointer silently truncates a linked list (that is exactly how the
+   GameObjectManager walk was losing 308 nodes and missing UnityEntry). */
+static int f_r8_ok(u64 a, u64* out) {
+    u64 v = 0;
+    if (!f_r(a, &v, 8)) return 0;
+    *out = v;
+    return 1;
+}
+/* Drop the translation cache so a failed read is retried with fresh page tables
+   instead of the possibly-stale cached PDPT/PD/PT pages. */
+static void f_cache_drop(void) {
+    engine_cache_init(&f_cache);
+    f_cache.cr3 = g_tgt_cr3;
+    f_cache.generation = g_ctx.generation;
+    f_cache_ready = 1;
+}
 static u32 f_r4(u64 a) { u32 v = 0; f_r(a, &v, 4); return v; }
 static int f_r32(u64 a) { int v = 0; f_r(a, &v, 4); return v; }
 static long long f_r64s(u64 a) { long long v = 0; f_r(a, &v, 8); return v; }
@@ -222,7 +246,12 @@ static int f_read_ascii(u64 addr, char* out, int cap) {
 static int f_cls(u64 obj, char* out, int cap) {
     out[0] = 0;
     if (!f_ok(obj)) return 0;
-    u64 k = f_r8(obj) & ~7ull;
+    u64 k = 0;
+    if (!f_r8_ok(obj, &k)) {
+        f_cache_drop();
+        if (!f_r8_ok(obj, &k)) return 0;
+    }
+    k &= ~7ull;
     if (!f_ok(k)) return 0;
 
     u32 slot = (u32)(((k >> 4) ^ (k >> 13)) & 255u);
@@ -236,9 +265,16 @@ static int f_cls(u64 obj, char* out, int cap) {
         return i > 0;
     }
 
-    u64 np = f_r8(k + 0x10);
     char buf[48];
-    if (!f_read_ascii(np, buf, sizeof(buf))) return 0;
+    u64 np = 0;
+    int got = f_r8_ok(k + 0x10, &np) && f_read_ascii(np, buf, sizeof(buf));
+    if (!got) {
+        /* A failed class-name read is NOT "this object is not of that class".
+           Retry with fresh page tables before drawing that conclusion. */
+        f_cache_drop();
+        if (!f_r8_ok(k + 0x10, &np) || !f_read_ascii(np, buf, sizeof(buf)))
+            return 0;
+    }
 
     s_kcache[slot].klass = k;
     for (int i = 0; i < 48; i++) s_kcache[slot].name[i] = buf[i];
@@ -372,24 +408,107 @@ static u64 f_mod(const char* lower) {
 }
 
 /* ---------- Unity GameObjectManager walks ---------- */
+
+/* Bounded component scan used by the name-independent fallback. */
+static u64 f_comp_by_class(u64 go, const char* cls, u32 max_comp) {
+    u32 cnt = f_r4(go + 0x30);
+    if (cnt == 0 || cnt > 512) return 0;
+    u64 arr = f_r8(go + 0x20);
+    if (!f_ok(arr)) return 0;
+    u32 lim = (cnt < max_comp) ? cnt : max_comp;
+    for (u32 i = 0; i < lim; i++) {
+        u64 nc = 0;
+        if (!f_r8_ok(arr + (u64)i * 16ull + 0x08, &nc) || !f_ok(nc)) continue;
+        u64 mono = f_r8(nc + 0x28) & ~7ull;
+        if (!f_ok(mono)) {
+            u64 p18 = f_r8(nc + 0x18) & ~7ull;
+            if (f_ok(p18)) mono = f_r8(p18);
+        }
+        if (f_ok(mono) && f_cls_is(mono, cls)) return mono;
+    }
+    return 0;
+}
+
+/* Read a GameObject's name, retrying once with a dropped translation cache.
+   Returns 1 only when the name was really read — a failed read is NOT an empty
+   name, and callers must not treat the two the same. */
+static int f_go_name(u64 go, char* nm, int cap) {
+    u64 np = 0;
+    if (!f_r8_ok(go + 0x50, &np)) {
+        f_cache_drop();
+        if (!f_r8_ok(go + 0x50, &np)) return 0;
+    }
+    if (np < 0x10000ull) return 0;
+    if (f_read_ascii(np, nm, cap)) return 1;
+    f_cache_drop();
+    return f_read_ascii(np, nm, cap);
+}
+
+/* Follow a list link. Returns 0 only when the link could not be read at all,
+   which is a HARD stop (not a null pointer). */
+static int f_link(u64 node, unsigned off, u64* out) {
+    if (f_r8_ok(node + off, out)) return 1;
+    f_cache_drop();
+    return f_r8_ok(node + off, out);
+}
+
 static u64 f_find_go(u64 gom, const char* want) {
     static const unsigned list_off[3] = { 0x18, 0x08, 0x28 };
     for (int li = 0; li < 3; li++) {
-        u64 head = f_r8(gom + list_off[li]);
-        if (!f_ok(head)) continue;
-        u64 node = f_r8(head + 0x08);
-        for (int step = 0; step < 2500 && f_ok(node) && node != head; step++) {
-            u64 go = f_r8(node + 0x10);
-            if (f_ok(go)) {
-                u64 np = f_r8(go + 0x50);
-                if (np >= 0x10000ull) {
+        u64 head = 0;
+        if (!f_r8_ok(gom + list_off[li], &head) || !f_ok(head)) continue;
+        for (int dir = 0; dir < 2; dir++) {
+            unsigned link_off = dir ? 0x00u : 0x08u;
+            u64 node = 0;
+            if (!f_link(head, link_off, &node)) continue;
+            for (int step = 0; step < 8192 && f_ok(node) && node != head; step++) {
+                u64 go = 0;
+                if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
                     char nm[64];
-                    if (f_read_ascii(np, nm, sizeof(nm))) {
+                    if (f_go_name(go, nm, sizeof(nm))) {
                         if (f_strstr(nm, want)) return go;
                     }
                 }
+                u64 next = 0;
+                if (!f_link(node, link_off, &next)) {
+                    /* The list continues past a page we could not read. Record
+                       it instead of pretending the list ended here. */
+                    fdiag_note_truncated(li);
+                    break;
+                }
+                if (next == node) break;
+                node = next;
             }
-            u64 next = f_r8(node + 0x08);
+        }
+    }
+    return 0;
+}
+
+/* Name-independent fallback: find the GameObject that owns a component of the
+   given IL2CPP class. This is what makes the chain resolve even when a
+   GameObject's name page is unreadable — the exact failure mode that left
+   UnityEntry unresolved on customer machines while the same build worked
+   elsewhere. Expensive, so it runs only after the name search failed and only
+   as often as the resolver's own backoff allows. */
+static u64 f_find_go_by_class(u64 gom, const char* cls, u64* out_comp) {
+    static const unsigned list_off[3] = { 0x18, 0x08, 0x28 };
+    if (out_comp) *out_comp = 0;
+    for (int li = 0; li < 3; li++) {
+        u64 head = 0;
+        if (!f_r8_ok(gom + list_off[li], &head) || !f_ok(head)) continue;
+        u64 node = 0;
+        if (!f_link(head, 0x08u, &node)) continue;
+        for (int step = 0; step < 8192 && f_ok(node) && node != head; step++) {
+            u64 go = 0;
+            if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
+                u64 comp = f_comp_by_class(go, cls, 96);
+                if (comp) {
+                    if (out_comp) *out_comp = comp;
+                    return go;
+                }
+            }
+            u64 next = 0;
+            if (!f_link(node, 0x08u, &next)) break;
             if (next == node) break;
             node = next;
         }
@@ -634,11 +753,38 @@ static void f_resolve_updaters(void) {
     }
 }
 
+typedef struct {
+    char magic[8];
+    u64 mod_up;
+    u64 mod_ga;
+    u64 gom;
+    u64 heads[3];
+    u64 first_nodes[3];
+    u64 first_gos[3];
+    u64 last_fail_va;
+    u64 last_pml4e;
+    u32 last_walk_stage;
+    u32 rf;
+    u32 steps[3];
+    u32 names_ok[3];
+    u32 match_ue;
+    u32 match_br;
+    u64 ue_go;
+    u64 ue_comp;
+    char samples[24][32];
+} f_gom_diag_t;
+static volatile f_gom_diag_t g_gom_diag = { "GOMDIAG" };
+
 static u64 f_resolve_chain(void) {
     if (s_resolve_fail > 0) { s_resolve_fail--; return 0; }
     if (!s_mod_up) s_mod_up = f_mod("unityplayer.dll");
     if (!s_mod_ga) s_mod_ga = f_mod("gameassembly.dll");
+    g_gom_diag.mod_up = s_mod_up;
+    g_gom_diag.mod_ga = s_mod_ga;
+    fdiag_chain_begin();
+    fdiag_set_chain_stage(g_ui.diag_chain_stage);
     if (!s_mod_up || !s_mod_ga) {
+        fdiag_set_verdict(FDIAG_VERDICT_NO_MODULES);
         g_ui.diag_chain_stage = 0;
         f_strcpy(g_ui.diag_chain_status, "Waiting for UnityPlayer.dll / GameAssembly.dll");
         s_resolve_fail = 10;
@@ -646,7 +792,10 @@ static u64 f_resolve_chain(void) {
     }
 
     s_gom = f_r8(s_mod_up + 0x2230768);
+    g_gom_diag.gom = s_gom;
+    fdiag_set_modules(s_mod_up, s_mod_ga, s_gom);
     if (!f_ok(s_gom)) {
+        fdiag_set_verdict(FDIAG_VERDICT_NO_GOM);
         g_ui.diag_chain_stage = 1;
         f_strcpy(g_ui.diag_chain_status, "Modules OK | Waiting for GameObjectManager");
         s_resolve_fail = 10;
@@ -658,14 +807,95 @@ static u64 f_resolve_chain(void) {
         s_battle_updater = 0; s_battle_ent_updater = 0;
         s_local_id = 0; s_local_srv_model = 0; s_local_sim_model = 0;
         s_ue_go = f_find_go(s_gom, "UnityEntry");
-        if (!s_ue_go) s_ue_go = f_find_go(s_gom, "[Entry]");
+        if (s_ue_go) fdiag_set_flag(FDIAG_FLAG_UE_BY_NAME);
         if (!s_ue_go) {
+            s_ue_go = f_find_go(s_gom, "[Entry]");
+            if (s_ue_go) fdiag_set_flag(FDIAG_FLAG_UE_BY_NAME);
+        }
+        /* Name lookup is the fragile part: it dies when the GameObject's name
+           page is one of the unreadable ones. Resolve by IL2CPP class instead —
+           the class pointer lives in the component, which is a different page. */
+        if (!s_ue_go) {
+            u64 comp = 0;
+            s_ue_go = f_find_go_by_class(s_gom, "UnityEntry", &comp);
+            if (s_ue_go) {
+                s_ue = comp;
+                g_gom_diag.ue_go = s_ue_go;
+                g_gom_diag.ue_comp = s_ue;
+                fdiag_set_flag(FDIAG_FLAG_UE_BY_CLASS);
+                fdiag_set_resolved(s_ue_go, s_ue, s_cam);
+            }
+        }
+        g_gom_diag.ue_go = s_ue_go;
+        if (!s_ue_go) {
+            static const unsigned loff[3] = { 0x18, 0x08, 0x28 };
+            int sidx = 0;
+            for (int li = 0; li < 3; li++) {
+                u64 hd = 0;
+                if (!f_r8_ok(s_gom + loff[li], &hd) || !f_ok(hd)) continue;
+                g_gom_diag.heads[li] = hd;
+                u64 nd = 0;
+                if (!f_link(hd, 0x08u, &nd) || !f_ok(nd)) continue;
+                g_gom_diag.first_nodes[li] = nd;
+                g_gom_diag.first_gos[li] = f_r8(nd + 0x10);
+                u32 stp = 0, nok = 0, ue_hits = 0, br_hits = 0;
+                u64 cur = nd;
+                for (; stp < 8192 && f_ok(cur) && cur != hd; stp++) {
+                    u64 go = 0;
+                    if (f_r8_ok(cur + 0x10, &go) && f_ok(go)) {
+                        char nm[32];
+                        if (f_go_name(go, nm, sizeof(nm))) {
+                            nok++;
+                            if (f_strstr(nm, "UnityEntry")) ue_hits++;
+                            if (f_strstr(nm, "[Entry]")) br_hits++;
+                            if (sidx < 24) {
+                                for (int c = 0; c < 31; c++) { g_gom_diag.samples[sidx][c] = nm[c]; if (!nm[c]) break; }
+                                g_gom_diag.samples[sidx][31] = 0;
+                                sidx++;
+                            }
+                            if (li == 0) fdiag_note_name(go, nm);
+                        }
+                    }
+                    u64 nxt = 0;
+                    if (!f_link(cur, 0x08u, &nxt)) { fdiag_note_truncated(li); break; }
+                    if (nxt == cur) break;
+                    cur = nxt;
+                }
+                g_gom_diag.steps[li] = stp;
+                g_gom_diag.names_ok[li] = nok;
+                g_gom_diag.match_ue = ue_hits;
+                g_gom_diag.match_br = br_hits;
+                fdiag_set_list(li, hd, stp, nok, ue_hits, br_hits);
+            }
+            g_gom_diag.last_fail_va = g_ui.rw_last_read_va;
+            g_gom_diag.last_pml4e = engine_last_pml4e;
+            g_gom_diag.last_walk_stage = (u32)engine_last_walk_stage;
+            g_gom_diag.rf = g_ui.rw_read_fail;
             g_ui.diag_chain_stage = 2;
-            f_strcpy(g_ui.diag_chain_status, "GOM OK | Searching for UnityEntry GameObject");
+            /* Distinguish the two states that used to look identical: the object
+               is genuinely absent from this scene, or its name page was one of
+               the unreadable ones. A walk whose names fail >5% of the time is
+               racing the list as Unity mutates it, and must be retried, not
+               reported as "broken". */
+            {
+                u32 nodes = g_gom_diag.steps[0];
+                u32 names = g_gom_diag.names_ok[0];
+                int unstable = nodes > 32 && (u64)names * 100ull < (u64)nodes * 95ull;
+                if (unstable) {
+                    fdiag_set_verdict(FDIAG_VERDICT_LIST_UNSTABLE);
+                    f_strcpy(g_ui.diag_chain_status,
+                             "GOM list churning | Retrying UnityEntry search");
+                } else {
+                    fdiag_set_verdict(FDIAG_VERDICT_ENTRY_ABSENT);
+                    f_strcpy(g_ui.diag_chain_status,
+                             "GOM OK | UnityEntry not in this scene (menu/lobby)");
+                }
+            }
             s_resolve_fail = 8;
             return 0;
         }
-        s_ue = f_find_component(s_ue_go, "UnityEntry");
+        if (!s_ue) s_ue = f_find_component(s_ue_go, "UnityEntry");
+        g_gom_diag.ue_comp = s_ue;
         if (!s_ue) {
             s_ue_go = 0;
             g_ui.diag_chain_stage = 2;
@@ -686,12 +916,56 @@ static u64 f_resolve_chain(void) {
     s_game_obj = game;
 
     u64 gm = 0;
+    u64 gm_unverified = 0;   /* right offset, class name unreadable */
+    fdiag_probe_reset(game);
+    /* Offsets are authoritative: GameAssembly metadata for class Game gives
+       0xD0 TpmEkProbeRunner, 0xD8 BuiltInModel, 0xE0 GameModel,
+       0xE8 PaymentsProcessor. Verify by class where possible, but a failed
+       class-name read must not veto the field — it is the same silent-miss
+       trap that lost UnityEntry. */
     static const unsigned gm_offs[4] = { 0xE0u, 0xD8u, 0xD0u, 0xE8u };
     for (int k = 0; k < 4; k++) {
-        u64 cand = f_r8(game + gm_offs[k]);
-        if (f_ok(cand) && f_cls_is(cand, "GameModel")) {
-            gm = cand;
-            break;
+        u64 cand = 0;
+        if (!f_r8_ok(game + gm_offs[k], &cand) || !f_ok(cand)) continue;
+        char cb[48];
+        int have = f_cls(cand, cb, sizeof(cb));
+        fdiag_probe_add(gm_offs[k], cand, have ? cb : "");
+        if (!have) {
+            /* Record where the class-name lookup died so the next run can tell a
+               genuinely dead object from a page the walker could not translate. */
+            u64 kp = 0, np = 0;
+            if (f_r8_ok(cand, &kp)) {
+                kp &= ~7ull;
+                if (f_ok(kp)) (void)f_r8_ok(kp + 0x10, &np);
+            }
+            fdiag_probe_detail(gm_offs[k], kp, np);
+        }
+        if (have && f_streq(cb, "GameModel")) { gm = cand; break; }
+        if (!have && gm_offs[k] == 0xE0u && !gm_unverified) gm_unverified = cand;
+    }
+    /* Structural confirmation for the unverified case: GameModel.BattleModel is
+       a readable class. If that resolves, the pointer at 0xE0 really is the
+       GameModel and only its own class-name page was unreadable. */
+    if (!gm && gm_unverified) {
+        u64 bm_c = 0;
+        if (f_r8_ok(gm_unverified + 0x10, &bm_c) && f_ok(bm_c) &&
+            f_cls_is(bm_c, "BattleModel")) {
+            gm = gm_unverified;
+            fdiag_set_flag(FDIAG_FLAG_GM_BY_STRUCTURE);
+        }
+    }
+    if (!gm) {
+        /* The fixed offsets are the fast path. When they miss (new build, or a
+           field that moved), scan and record every class found so the operator
+           sees the real layout instead of a bare "waiting for GameModel". */
+        for (unsigned off = 0x10u; off <= 0x200u; off += 8u) {
+            u64 cand = 0;
+            if (!f_r8_ok(game + off, &cand) || !f_ok(cand)) continue;
+            char cb[48];
+            int have = f_cls(cand, cb, sizeof(cb));
+            if (!have) continue;
+            fdiag_probe_add(off, cand, cb);
+            if (f_streq(cb, "GameModel")) { gm = cand; break; }
         }
     }
     if (!gm) {
@@ -701,13 +975,33 @@ static u64 f_resolve_chain(void) {
     }
     s_game_model = gm;
 
-    u64 bm = f_r8(gm + 0x10);
-    if (!f_ok(bm) || !f_cls_is(bm, "BattleModel")) {
+    u64 bm = 0;
+    if (!f_r8_ok(gm + 0x10, &bm) || !f_ok(bm)) {
         s_battle_model = 0;
         s_world_ent = 0;
         g_ui.diag_chain_stage = 5;
         f_strcpy(g_ui.diag_chain_status, "In Main Menu / Lobby (BattleModel not loaded)");
         return 0;
+    }
+    if (!f_cls_is(bm, "BattleModel")) {
+        /* BattleModel is genuinely null in the menu; a non-null pointer whose
+           class page is unreadable is still a live BattleModel. Confirm through
+           its own BattleEntitiesModel / WorldEntitiesModel children. */
+        u64 be_c = 0, we_c = 0;
+        int structural = 0;
+        if (f_r8_ok(bm + 0x90, &be_c) && f_ok(be_c) && f_cls_is(be_c, "BattleEntitiesModel"))
+            structural = 1;
+        if (!structural && f_r8_ok(bm + 0x518, &we_c) && f_ok(we_c) &&
+            f_cls_is(we_c, "WorldEntitiesModel"))
+            structural = 1;
+        if (!structural) {
+            s_battle_model = 0;
+            s_world_ent = 0;
+            g_ui.diag_chain_stage = 5;
+            f_strcpy(g_ui.diag_chain_status, "In Main Menu / Lobby (BattleModel not loaded)");
+            return 0;
+        }
+        fdiag_set_flag(FDIAG_FLAG_BM_BY_STRUCTURE);
     }
     s_battle_model = bm;
 
@@ -737,6 +1031,8 @@ static u64 f_resolve_chain(void) {
     f_resolve_updaters();
     g_ui.diag_chain_stage = 7;
     f_strcpy(g_ui.diag_chain_status, "In Match | WorldEntitiesModel Active");
+    fdiag_set_verdict(FDIAG_VERDICT_OK);
+    fdiag_set_resolved(g_gom_diag.ue_go, g_gom_diag.ue_comp, s_cam);
     s_resolve_fail = 0;
     return we;
 }
@@ -4148,6 +4444,7 @@ static void f_run_live_rw_self_test(void) {
 /* 8. Loot Vacuum / Nearest Pickup, Auto Heal, Auto Armor, Auto Join PD */
 static u32 s_last_pickup_ms;
 static u32 s_last_heal_ms;
+static int s_last_pd_join = -1;
 
 static u32 f_ga_export_rva(const char* want_name) {
     if (!f_ok(s_mod_ga)) return 0;
@@ -4579,7 +4876,6 @@ static void f_apply_utility_automation(void) {
     f_try_auto_heal_or_armor(battle_input, now_ms);
 
     /* C. Auto Join PD Reinforcements (from native_actions.cpp: SyncAutoJoinPd) */
-    static int s_last_pd_join = -1;
     if (g_ui.auto_join_pd != s_last_pd_join && f_ok(s_global_model) && f_cls_is(s_global_model, "GlobalModel")) {
         u64 setting = f_r8(s_global_model + 0x128);
         if (f_ok(setting) && f_cls_is(setting, "GameSetting")) {
@@ -4684,14 +4980,145 @@ static void f_apply_cosmetics(void) {
     }
 }
 
+void feat_target_reset(void) {
+    g_esp_ready = 0;
+    f_cache_ready = 0;
+    engine_cache_init(&f_cache);
+
+    s_target_peb = 0;
+    s_mod_up = 0;
+    s_mod_ga = 0;
+    s_cam = 0;
+    mem_set(s_vp, 0, sizeof(s_vp));
+    s_vp_ok = 0;
+    s_cam_pos = (fvec3){0, 0, 0};
+    s_cam_fwd = (fvec3){0, 0, 1};
+    s_cam_right = (fvec3){1, 0, 0};
+    s_cam_up = (fvec3){0, 1, 0};
+    s_cam_tan_half_fov = 0.57735f;
+
+    s_gom = 0;
+    s_ue_go = 0;
+    s_ue = 0;
+    s_game_obj = 0;
+    s_game_model = 0;
+    s_battle_model = 0;
+    s_battle_ent = 0;
+    s_world_ent = 0;
+    s_global_model = 0;
+    s_battle_updater = 0;
+    s_battle_ent_updater = 0;
+    s_local_id = 0;
+    s_local_srv_model = 0;
+    s_local_sim_model = 0;
+    s_resolve_fail = 0;
+    s_frame_counter = 0;
+    s_last_updater_scan_tick = 0;
+
+    f_vehicle_count = 0;
+    f_actor_count = 0;
+    f_local_actor_idx = -1;
+    f_loot_count = 0;
+    f_station_count = 0;
+    f_base_count = 0;
+    f_roulette_present = 0;
+    f_roulette_number = 0;
+    f_roulette_phase[0] = 0;
+    s_raw_char_count = 0;
+    s_char_view_count = 0;
+    s_friend_ref_count = 0;
+
+    mem_set(s_kcache, 0, sizeof(s_kcache));
+    mem_set(s_ncache, 0, sizeof(s_ncache));
+    mem_set(s_rig_cache, 0, sizeof(s_rig_cache));
+    mem_set(s_rig_parents, 0, sizeof(s_rig_parents));
+    mem_set(s_rig_slots, 0, sizeof(s_rig_slots));
+
+    s_was_fov_applied = 0;
+    s_sky_ctrl = 0;
+    s_sky_settings = 0;
+    s_sky_world = 0;
+    s_sky_search_tick = 0;
+    mem_set(s_orig_sky, 0, sizeof(s_orig_sky));
+
+    s_freecam_active = 0;
+    s_freecam_pos = (fvec3){0, 0, 0};
+    s_freecam_yaw = 0;
+    s_freecam_pitch = 0;
+    s_freecam_lock_yaw = 0;
+    s_freecam_lock_pitch = 0;
+    s_freecam_last_ms = 0;
+    s_freecam_last_bm = 0;
+
+    s_locked_aim_id = 0;
+    s_bezier_init_err = 0;
+    s_bezier_arc_sign = 1.0f;
+    s_bezier_last_ms = 0;
+    s_aim_last_ms = 0;
+    s_trig_next_ms = 0;
+    s_last_pickup_ms = 0;
+    s_last_heal_ms = 0;
+    s_last_pd_join = -1;
+    s_il2cpp_ga_cached = 0;
+    s_models_image = 0;
+    s_type_def_table = 0;
+
+    mem_set(s_orig_skin_desc, 0, sizeof(s_orig_skin_desc));
+    mem_set(s_orig_skin_cap, 0, sizeof(s_orig_skin_cap));
+    mem_set(s_orig_mask_vis, 0, sizeof(s_orig_mask_vis));
+    mem_set(s_orig_mask_cap, 0, sizeof(s_orig_mask_cap));
+    mem_set(s_last_skin_model, 0, sizeof(s_last_skin_model));
+
+    g_ui.diag_camera_valid = 0;
+    g_ui.diag_actor_count = 0;
+    g_ui.diag_loot_count = 0;
+    g_ui.diag_vehicle_count = 0;
+    g_ui.diag_station_count = 0;
+    g_ui.diag_base_count = 0;
+    g_ui.diag_chain_stage = 0;
+    f_strcpy(g_ui.diag_chain_status, "Waiting for ROB RUN process");
+    g_ui.live_actor_count = 0;
+    g_ui.pickup_nearest_now = 0;
+    g_ui.rw_read_count = 0;
+    g_ui.rw_write_count = 0;
+    g_ui.rw_read_fail = 0;
+    g_ui.rw_write_fail = 0;
+    g_ui.rw_last_read_va = 0;
+    g_ui.rw_last_write_va = 0;
+    g_ui.rw_test_requested = 1;
+    g_ui.rw_test_status = 0;
+    g_ui.rw_test_summary[0] = 0;
+
+    if (g_prm) {
+        g_prm->out_dbg[48] = 0;
+        g_prm->out_dbg[49] = 0;
+        for (int i = 50; i < 62; i++) g_prm->out_dbg[i] = 0;
+    }
+}
+
 void feat_refresh_camera(void) {
     if (!g_esp_ready || !f_ok(s_cam)) return;
     f_camera_matrices(s_cam);
 }
 
+/* Persist the diagnostic record so a remote operator pulls a file with the
+   relay's !download instead of trying to reproduce the customer's machine. */
+static u32 s_diag_tick;
+static void f_diag_pump(void) {
+    s_diag_tick++;
+    if ((s_diag_tick & 255u) != 0) return;   /* ~every 256 frames */
+    fdiag_set_context(g_prm ? g_prm->out_self_cr3 : 0, g_tgt_cr3,
+                      g_prm ? g_prm->target_pid : 0,
+                      g_ctx.phys_upper, g_ctx.identity_va, g_ctx.identity_size);
+    fdiag_set_chain_stage((u32)g_ui.diag_chain_stage);
+    fdiag_set_resolved(g_gom_diag.ue_go, g_gom_diag.ue_comp, s_cam);
+    (void)fdiag_write();
+}
+
 void feat_tick(void) {
     if (!g_tgt_cr3) return;
     g_esp_ready = 1;
+    f_diag_pump();
     if (!f_cache_ready) {
         engine_cache_init(&f_cache);
         f_cache.cr3 = g_tgt_cr3;
@@ -4699,13 +5126,10 @@ void feat_tick(void) {
         f_cache_ready = 1;
     }
     s_frame_counter++;
-    /* Refresh cached target PML4 page every 32 ticks so newly allocated Unity/IL2CPP
-       virtual memory regions (>512 GiB PML4 slots) are immediately visible */
+    /* Refresh target PML4 cache every 32 ticks via f_cache.pml4 so newly allocated
+       Unity/IL2CPP virtual memory regions (>512 GiB PML4 slots) are immediately visible */
     if ((s_frame_counter & 31u) == 0 && g_tgt_cr3) {
-        if (engine_phys_copy(&g_ctx, &g_ops, g_tgt_cr3 & ROBRUN_PAGE_MASK,
-                             g_ctx.cached_pml4, 0x1000, 0) == ENGINE_OK) {
-            g_ctx.pml4_base2 = g_tgt_cr3 & ROBRUN_PAGE_MASK;
-        }
+        g_ctx.pml4_base2 = g_tgt_cr3 & ROBRUN_PAGE_MASK;
         engine_cache_init(&f_cache);
         f_cache.cr3 = g_tgt_cr3;
         f_cache.generation = g_ctx.generation;
@@ -4802,6 +5226,7 @@ void feat_tick(void) {
 }
 
 void f_draw_overlay(int width, int height) {
+    if (!g_tgt_cr3 || !g_esp_ready) return;
     float sw = (float)width, sh = (float)height;
     float scx = sw * 0.5f, scy = sh * 0.5f;
 
