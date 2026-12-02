@@ -27,7 +27,7 @@ rc /nologo /fo asuscert.res loader_asuscert.rc
 if errorlevel 1 (echo RC_FAIL & exit /b 1)
 ml64 /nologo /c /Ithird_party /Ithird_party\themida /Fo SecureEngineMacros.obj third_party\themida\SecureEngineMacros.asm
 if errorlevel 1 (echo LOADER_ASM_FAIL & exit /b 1)
-cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS /Ithird_party\themida src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\physmem_dacl.c src\loader\ntkrnldata.c src\loader\cloud_fetch.c src\loader\rammap.c src\loader\probe.c src\loader\smbios.c src\loader\asio2_blob.c src\common\sha256.c SecureEngineMacros.obj /link /SUBSYSTEM:CONSOLE /OUT:out\loader.unprotected.exe advapi32.lib psapi.lib winhttp.lib asuscert.res
+cl /nologo /O2 /GS- /D_CRT_SECURE_NO_WARNINGS /Ithird_party\themida src\loader\loader_main.c src\loader\mapper.c src\loader\service_util.c src\loader\mpnotify_patch.c src\loader\physmem_dacl.c src\loader\ntkrnldata.c src\loader\cloud_fetch.c src\loader\rammap.c src\loader\probe.c src\loader\smbios.c src\loader\asio2_blob.c src\loader\il2cpp_meta.c src\common\sha256.c SecureEngineMacros.obj /link /SUBSYSTEM:CONSOLE /OUT:out\loader.unprotected.exe advapi32.lib psapi.lib winhttp.lib asuscert.res
 if errorlevel 1 (echo LOADER_BUILD_FAIL & exit /b 1)
 if exist "C:\Users\yo\Themida\Themida.exe" (
     echo === Themida 3.2.6.0 protection ===

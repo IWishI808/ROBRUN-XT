@@ -30,6 +30,7 @@
 #include "smbios.h"
 #include "bootstrapper_policy.h"
 #include "../common/params.h"
+#include "../common/il2cpp_meta.h"
 #include "../common/asio2_protocol.h"
 #if defined(_MSC_VER) && defined(_WIN64)
 #include "../../third_party/themida/SecureEngineMacros.h"
@@ -134,7 +135,7 @@ static int cleanup_injected_host(DWORD pid, uint64_t params_va) {
     int can_terminate = 1;
     uint64_t slot = prm.out_identity_va >> 39;
     uint64_t entry_value = ~0ull;
-    if (prm.out_self_cr3 && slot >= 10 && slot <= 255) {
+    if (robrun_host_needs_pml4_unmap(prm.out_self_cr3, prm.out_identity_va)) {
         can_terminate = 0;
         HANDLE device = CreateFileW(L"\\\\.\\Asusgio2", GENERIC_READ | GENERIC_WRITE,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
@@ -304,20 +305,54 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
     si.cb = sizeof(si);
     memset(pi, 0, sizeof(*pi));
 
-    /* parent spoofing: Explorer, like the observed ARTIC hosts */
+    /* parent spoofing: Explorer, like the observed ARTIC hosts.
+       NOTE: when spoofing Explorer as parent via PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+       Windows inherits Explorer's medium-IL filtered token unless CreateProcessAsUserW
+       explicitly supplies an elevated token! A medium-IL token cannot open AsIO2 or
+       query real kernel addresses on Win11 24H2/25H2. Always pass our own elevated
+       token (when already in the console session) or winlogon's SYSTEM token (when
+       hopping from session 0) to CreateProcessAsUserW. */
+    DWORD console_sid = WTSGetActiveConsoleSessionId();
+    DWORD self_sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
+    DWORD target_sid = (console_sid != 0xFFFFFFFF) ? console_sid : self_sid;
+
     HANDLE explorer = NULL;
-    DWORD explorer_pid = find_pid_by_name(L"explorer.exe");
+    DWORD explorer_pid = 0;
+    {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe;
+            memset(&pe, 0, sizeof(pe));
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    DWORD ps = 0;
+                    if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0 &&
+                        ProcessIdToSessionId(pe.th32ProcessID, &ps) &&
+                        ps == target_sid) {
+                        explorer_pid = pe.th32ProcessID;
+                        break;
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        if (!explorer_pid)
+            explorer_pid = find_pid_by_name(L"explorer.exe");
+    }
     if (explorer_pid) {
         explorer = OpenProcess(PROCESS_CREATE_PROCESS, FALSE, explorer_pid);
     }
     DWORD flags = CREATE_SUSPENDED;
     STARTUPINFOEXW six;
     LPPROC_THREAD_ATTRIBUTE_LIST attr = NULL;
+    memset(&six, 0, sizeof(six));
+    six.StartupInfo.cb = sizeof(six);
+    six.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
+    six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
     if (explorer) {
-        memset(&six, 0, sizeof(six));
-        six.StartupInfo.cb = sizeof(six);
-        six.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
         SIZE_T attr_size = 0;
         InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
         attr = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, attr_size);
@@ -331,10 +366,6 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
             HeapFree(GetProcessHeap(), 0, attr);
             attr = NULL;
         }
-    } else {
-        six.StartupInfo.cb = sizeof(six);
-        six.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
     }
 
     wchar_t cmdline[MAX_PATH + 4];
@@ -342,37 +373,12 @@ static HANDLE open_host_with_explorer_parent(PROCESS_INFORMATION* pi,
     wcscat_s(cmdline, MAX_PATH + 4, mpnotify);
     wcscat_s(cmdline, MAX_PATH + 4, L"\"");
 
-    /* Always use winlogon.exe's unrestricted SYSTEM token on the user's
-       interactive desktop (winsta0\default of the console session) so that:
-       1. NtQuerySystemInformation(SystemModuleInformation) returns real kernel
-          base addresses (Explorer's medium-IL filtered token zeros them out on
-          Win11 24H2/25H2 when loader.exe runs in the same console session!).
-       2. The SDL2 overlay window is visible on the user's desktop. */
     {
-        DWORD console_sid = WTSGetActiveConsoleSessionId();
-        DWORD self_sid = 0;
-        ProcessIdToSessionId(GetCurrentProcessId(), &self_sid);
-        DWORD target_sid = (console_sid != 0xFFFFFFFF) ? console_sid : self_sid;
-        DWORD exp_pid = find_pid_by_name(L"explorer.exe");
         HANDLE tok = session_process_token(target_sid, L"winlogon.exe", NULL);
         if (tok) {
-            /* parent = explorer of that session (ARTIC-identical) */
-            HANDLE exp2 = exp_pid ? OpenProcess(PROCESS_CREATE_PROCESS, FALSE, exp_pid) : NULL;
-            if (exp2) {
-                if (attr && six.lpAttributeList)
-                    UpdateProcThreadAttribute(attr, 0,
-                        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-                        &exp2, sizeof(exp2), NULL, NULL);
-            }
-            six.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
-            six.StartupInfo.wShowWindow = SW_SHOWNORMAL;
-            six.StartupInfo.lpDesktop = (LPWSTR)L"winsta0\\default";
-            if (!attr) { six.StartupInfo.cb = sizeof(six); }
             BOOL ok2 = CreateProcessAsUserW(tok, mpnotify, cmdline,
-                                            NULL, NULL, FALSE,
-                                            flags | (attr && six.lpAttributeList ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                                            NULL, NULL, FALSE, flags,
                                             NULL, NULL, &six.StartupInfo, pi);
-            if (exp2) CloseHandle(exp2);
             CloseHandle(tok);
             if (ok2) {
                 if (attr) {
@@ -724,6 +730,19 @@ int wmain(int argc, wchar_t** argv) {
             prm.psi_rva = ntd.psi_rva;
         }
     }
+    {
+        for (int ki = 0; ki < RR_KLASS_COUNT; ki++) prm.il2cpp_type_def_idx[ki] = -1;
+        int n_kl = rr_il2cpp_resolve_from_pid((uint32_t)target_pid,
+                                              &prm.il2cpp_meta_version,
+                                              &prm.il2cpp_type_info_table_rva,
+                                              prm.il2cpp_type_def_idx);
+        printf("[meta] v%u table_rva=0x%X resolved=%d/%d (ue=%d gm=%d bm=%d)\n",
+               prm.il2cpp_meta_version, prm.il2cpp_type_info_table_rva,
+               n_kl > 0 ? n_kl : 0, RR_KLASS_COUNT,
+               prm.il2cpp_type_def_idx[RR_K_UNITY_ENTRY],
+               prm.il2cpp_type_def_idx[RR_K_GAME_MODEL],
+               prm.il2cpp_type_def_idx[RR_K_BATTLE_MODEL]);
+    }
 
     if (robrun_write_params(host, &img, &prm) != 0) {
         printf("ROBRUN_MAP_FAIL=1\n");
@@ -906,10 +925,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("ROBRUN_WRITE_VERIFIED=%d\n", write_ok);
     }
 
-    int discovery_ok = out.out_status == ROBRUN_STATUS_OK && out.out_target_cr3 != 0;
+    int discovery_ok = out.out_status == ROBRUN_STATUS_OK && out.out_target_cr3 != 0 &&
+                       out.out_dbg[63] >= 60;
     int success = discovery_ok &&
                   (!marker_va || (read_ok && (!do_write || write_ok)));
     printf("ROBRUN_TARGET_DISCOVERED=%d\n", discovery_ok ? 1 : 0);
+    printf("ROBRUN_TARGET_ACTIVE=%lu\n", out.out_target_active);
+    printf("ROBRUN_REATTACH_COUNT=%lu\n", out.out_reattach_count);
     printf("ROBRUN_SMOKE_VERIFIED=%d\n", marker_va && success ? 1 : 0);
 
     /* The raw PML4 mapping has no Mm/VAD owner. Keep the host alive rather

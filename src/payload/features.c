@@ -1,5 +1,6 @@
 #include <stdarg.h>
 #include "features_diag.h"
+#include "../common/il2cpp_meta.h"
 /*
  * features.c — external game features & physical memory backend for ROB RUN.
  *
@@ -572,6 +573,45 @@ static u64 f_find_component(u64 go, const char* cls) {
 static u64 s_ue_klass;
 static u32 s_ue_klass_misses;
 
+/* Live Il2CppClass* table populated from loader-parsed global-metadata.dat
+   indices + GameAssembly.dll's s_TypeInfoDefinitionTable. Each entry is
+   resolved in 1 read and cached permanently for the lifetime of the target. */
+static u64 s_meta_table_va;
+static u64 s_meta_klasses[RR_KLASS_COUNT];
+
+static void f_meta_bind_klasses(void) {
+    if (!f_ok(s_mod_ga) || !g_params || !g_params->il2cpp_type_info_table_rva) return;
+    if (!f_ok(s_meta_table_va)) {
+        u64 tv = 0;
+        if (f_r8_ok(s_mod_ga + (u64)g_params->il2cpp_type_info_table_rva, &tv) && f_ok(tv))
+            s_meta_table_va = tv;
+        else
+            return;
+    }
+    for (int i = 0; i < RR_KLASS_COUNT; i++) {
+        if (s_meta_klasses[i]) continue;
+        int32_t idx = g_params->il2cpp_type_def_idx[i];
+        if (idx < 0) continue;
+        u64 kp = 0;
+        if (f_r8_ok(s_meta_table_va + (u64)(uint32_t)idx * 8ull, &kp) && f_ok(kp))
+            s_meta_klasses[i] = kp;
+    }
+    if (!s_ue_klass && s_meta_klasses[RR_K_UNITY_ENTRY]) {
+        s_ue_klass = s_meta_klasses[RR_K_UNITY_ENTRY];
+        fdiag_set_ue_klass(s_ue_klass, s_mod_ga);
+    }
+}
+
+static int f_is_klass_or_name(u64 obj, int kid, const char* fallback_name) {
+    if (!f_ok(obj)) return 0;
+    if (kid >= 0 && kid < RR_KLASS_COUNT && s_meta_klasses[kid]) {
+        u64 k = 0;
+        if (f_r8_ok(obj, &k) && (k & ~7ull) == s_meta_klasses[kid]) return 1;
+        return 0;
+    }
+    return f_cls_is(obj, fallback_name);
+}
+
 /* The GameObject component array is an array of { Il2CppClass* type; void* comp; }.
    Matching on the type pointer identifies a component in ONE read, with no managed
    dereference and no class-name lookup — the exact hops that were failing. */
@@ -939,6 +979,7 @@ static u64 f_resolve_chain(void) {
     s_gom = f_r8(s_mod_up + 0x2230768);
     g_gom_diag.gom = s_gom;
     fdiag_set_modules(s_mod_up, s_mod_ga, s_gom);
+    f_meta_bind_klasses();
     if (!f_ok(s_gom)) {
         fdiag_set_verdict(FDIAG_VERDICT_NO_GOM);
         g_ui.diag_chain_stage = 1;
@@ -947,7 +988,7 @@ static u64 f_resolve_chain(void) {
         return 0;
     }
 
-    if (!f_ok(s_ue) || !f_cls_is(s_ue, "UnityEntry")) {
+    if (!f_ok(s_ue) || !f_is_klass_or_name(s_ue, RR_K_UNITY_ENTRY, "UnityEntry")) {
         s_ue = 0; s_ue_go = 0; s_world_ent = 0; s_battle_ent = 0; s_battle_model = 0;
         s_battle_updater = 0; s_battle_ent_updater = 0;
         s_local_id = 0; s_local_srv_model = 0; s_local_sim_model = 0;

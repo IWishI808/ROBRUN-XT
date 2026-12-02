@@ -61,6 +61,12 @@ typedef struct robrun_params {
     uint8_t  out_pattern[64];    /* data read back from the target */
     uint8_t  out_written[64];    /* data written to the target */
     uint8_t  out_dbg[64];        /* scratch diagnostics (same lo/hi offsets) */
+    uint32_t out_reattach_count;
+    uint32_t out_target_active;
+    /* IL2CPP v39 metadata (filled by loader from global-metadata.dat + GameAssembly.dll) */
+    uint32_t il2cpp_meta_version;
+    uint32_t il2cpp_type_info_table_rva;
+    int32_t  il2cpp_type_def_idx[8]; /* indexed by rr_klass_id; -1 if unresolved */
 } robrun_params;
 #pragma pack(pop)
 
