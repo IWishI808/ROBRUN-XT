@@ -11,14 +11,20 @@ typedef struct rr_klass_spec {
 } rr_klass_spec;
 
 static const rr_klass_spec k_specs[RR_KLASS_COUNT] = {
-    { "Start",                       "UnityEntry"            },
-    { "Game",                        "Game"                  },
-    { "Game",                        "GameModel"             },
-    { "Game.Battle",                 "BattleModel"           },
-    { "Game.Battle",                 "BattleEntitiesModel"   },
-    { "Models.Models.WorldEntities", "WorldEntitiesModel"    },
-    { "Game.Battle",                 "BattleUpdater"         },
-    { "Game.Battle",                 "BattleEntitiesUpdater" },
+    { "Start",                             "UnityEntry"               },
+    { "Game",                              "Game"                     },
+    { "Game",                              "GameModel"                },
+    { "Game.Battle",                       "BattleModel"              },
+    { "Game.Battle",                       "BattleEntitiesModel"      },
+    { "Models.Models.WorldEntities",       "WorldEntitiesModel"       },
+    { "Game.Battle",                       "BattleUpdater"            },
+    { "Game.Battle",                       "BattleEntitiesUpdater"    },
+    { "Game.Battle.EntityModel.Player",    "PlayerRotationInputModel" },
+    { "Models.Prediction.BattleInput",     "BattleInputModel"         },
+    { "Game.Battle.Entities.Player.Camera","BattleCameraModel"        },
+    { "Game.Battle.EntityModel.Player",    "PlayerEntityModel"        },
+    { "Models.Models.BattleCharacter",     "BattleCharacterModel"     },
+    { "Models.Models.Health",              "HealthModel"              },
 };
 
 static uint16_t rd_u16(const uint8_t* p) {

@@ -551,10 +551,11 @@ static int validate_target_image(engine_ctx* ctx, engine_ops* ops, u64 dtb,
         return 0;
 
     u8 mz[2] = { 0, 0 };
-    if (!walk_validated(ctx, ops, dtb, base, &pa) || pa == 0 ||
-        engine_phys_copy(ctx, ops, pa, mz, 2, 0) != ENGINE_OK ||
-        mz[0] != 'M' || mz[1] != 'Z')
-        return 0;
+    if (walk_validated(ctx, ops, dtb, base, &pa) && pa != 0 &&
+        engine_phys_copy(ctx, ops, pa, mz, 2, 0) == ENGINE_OK) {
+        if (mz[0] != 'M' || mz[1] != 'Z')
+            return 0;
+    }
 
     if (base_out) *base_out = base;
     if (peb_out) *peb_out = peb;
@@ -1362,7 +1363,7 @@ static int target_bind(u32 pid, u64 eproc, u64 dtb, u64 base, u64 peb) {
     return 1;
 }
 
-static int target_current_alive(void) {
+static int target_pml4_live(void) {
     if (!g_target_bound || !g_prm || !g_prm->target_pid || !g_tgt_cr3) return 0;
 
     /* Fast physical check: a torn-down process zeroes PML4[0x1FF] (kernel entry) */
@@ -1370,29 +1371,24 @@ static int target_current_alive(void) {
     if (engine_phys_copy(&g_ctx, &g_ops, (g_tgt_cr3 & ROBRUN_PAGE_MASK) + 0xFF8,
                          &live, 8, 0) != ENGINE_OK || live == 0)
         return 0;
-
-    u64 eproc = 0, dtb = 0, base = 0, peb = 0;
-    int found = walk_processes(&g_ctx, &g_ops, 0, g_prm->target_pid,
-                               (const wchar_t*)g_prm->target_name, 0, 0,
-                               &eproc, &dtb, &base, &peb, 0);
-    if ((found & 2) && eproc == g_prm->out_target_eproc &&
-        (dtb & ROBRUN_PAGE_MASK) == g_tgt_cr3 &&
-        base == g_prm->out_target_base) {
-        return 1;
-    }
-    return 0;
+    return 1;
 }
 
 /* Pick the most recently launched matching process (largest CreateTime) via
    SystemProcessInformation (class 5). Handles launchers/stubs (e.g. an older
-   parent ROB RUN.exe) that stay alive alongside the newly spawned game. */
-static u32 find_newest_target_pid(const wchar_t* wname) {
+   parent ROB RUN.exe) that stay alive alongside the newly spawned game, and
+   also reports whether cur_pid is still alive in the process table. */
+static u32 find_newest_target_pid(const wchar_t* wname, u32 cur_pid, int* out_cur_alive) {
+    if (out_cur_alive) *out_cur_alive = 0;
     if (!p_NtQuerySystemInformation || !wname || !wname[0]) return 0;
 
     __declspec(align(64)) static u8 proc_buf[0x180000];
     u32 needed = 0;
     NTSTATUS st = p_NtQuerySystemInformation(5, proc_buf, sizeof(proc_buf), &needed);
-    if (st < 0) return 0;
+    if (st < 0) {
+        if (out_cur_alive && cur_pid) *out_cur_alive = 1; /* syscall error: assume alive */
+        return 0;
+    }
 
     u32 best_pid = 0;
     u64 best_ct = 0;
@@ -1418,6 +1414,8 @@ static u32 find_newest_target_pid(const wchar_t* wname) {
                 if (a != b) { eq = 0; break; }
             }
             if (eq && i == wchars && wname[i] == 0) {
+                if (cur_pid && pid == cur_pid && out_cur_alive)
+                    *out_cur_alive = 1;
                 if (!best_pid || create_time > best_ct) {
                     best_pid = pid;
                     best_ct = create_time;
@@ -1435,8 +1433,11 @@ void payload_target_watch(u32 now_ms) {
     if ((u32)(now_ms - g_target_watch_ms) < 1000u) return;
     g_target_watch_ms = now_ms;
 
-    u32 newest_pid = find_newest_target_pid((const wchar_t*)g_prm->target_name);
-    if (g_target_bound && target_current_alive()) {
+    int cur_alive = 0;
+    u32 newest_pid = find_newest_target_pid((const wchar_t*)g_prm->target_name,
+                                            g_target_bound ? g_prm->target_pid : 0,
+                                            &cur_alive);
+    if (g_target_bound && cur_alive && target_pml4_live()) {
         if (newest_pid && newest_pid != g_prm->target_pid) {
             target_detach();
         } else {
@@ -1732,7 +1733,7 @@ static void payload_body(robrun_params* prm) {
     g_params = prm;
 
     if (!prm->target_pid) {
-        u32 newest_pid = find_newest_target_pid(prm->target_name);
+        u32 newest_pid = find_newest_target_pid(prm->target_name, 0, 0);
         if (newest_pid) prm->target_pid = newest_pid;
     }
 

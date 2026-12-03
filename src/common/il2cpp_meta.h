@@ -9,7 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define RR_KLASS_COUNT 8
+#define RR_KLASS_COUNT 14
 
 typedef enum rr_klass_id {
     RR_K_UNITY_ENTRY = 0,
@@ -19,7 +19,13 @@ typedef enum rr_klass_id {
     RR_K_BATTLE_ENTITIES_MODEL,
     RR_K_WORLD_ENTITIES_MODEL,
     RR_K_BATTLE_UPDATER,
-    RR_K_BATTLE_ENTITIES_UPDATER
+    RR_K_BATTLE_ENTITIES_UPDATER,
+    RR_K_PLAYER_ROT_INPUT,
+    RR_K_BATTLE_INPUT,
+    RR_K_BATTLE_CAMERA,
+    RR_K_PLAYER_ENTITY_MODEL,
+    RR_K_BATTLE_CHAR_MODEL,
+    RR_K_HEALTH_MODEL
 } rr_klass_id;
 
 /*

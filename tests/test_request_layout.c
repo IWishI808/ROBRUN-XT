@@ -26,7 +26,7 @@ int main(void) {
     CHECK(offsetof(robrun_params, il2cpp_meta_version) == offsetof(robrun_params, out_target_active) + 4);
     CHECK(offsetof(robrun_params, il2cpp_type_info_table_rva) == offsetof(robrun_params, il2cpp_meta_version) + 4);
     CHECK(offsetof(robrun_params, il2cpp_type_def_idx) == offsetof(robrun_params, il2cpp_type_info_table_rva) + 4);
-    CHECK(sizeof(robrun_params) == 0x5F8);
+    CHECK(sizeof(robrun_params) == 0x610);
 
     /* 2. Serialize the captured seq 3679 map request */
     asio2_map_req r;

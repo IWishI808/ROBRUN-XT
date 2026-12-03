@@ -1280,7 +1280,7 @@ static u64 f_resolve_chain(void) {
     if (be) {
         u64 pe = f_r8(be + 0xD0);
         if (!f_ok(pe)) pe = f_r8(be + 0xE0);
-        if (f_ok(pe) && f_cls_is(pe, "PlayerEntityModel")) {
+        if (f_ok(pe) && f_is_klass_or_name(pe, RR_K_PLAYER_ENTITY_MODEL, "PlayerEntityModel")) {
             int id = f_r32(pe + 0x10);
             if (id > 0) s_local_id = id;
         }
@@ -2114,15 +2114,12 @@ static void f_merge_raw_char(int eid, u64 srv, u64 sim, int is_bot, int is_local
 
 static void f_add_player_cb(u64 key, u64 val, void* ctx) {
     int merge_only = (ctx != 0);
-    char cls[48];
-    if (!f_cls(val, cls, sizeof(cls))) return;
-
-    if (f_streq(cls, "PlayerEntityModel")) {
+    if (f_is_klass_or_name(val, RR_K_PLAYER_ENTITY_MODEL, "PlayerEntityModel")) {
         u64 srv = 0, sim = 0;
         static const unsigned cand[4] = { 0x18, 0x20, 0x28, 0x30 };
         for (int c = 0; c < 4; c++) {
             u64 p = f_r8(val + cand[c]);
-            if (f_ok(p) && f_cls_is(p, "BattleCharacterModel")) {
+            if (f_ok(p) && f_is_klass_or_name(p, RR_K_BATTLE_CHAR_MODEL, "BattleCharacterModel")) {
                 if (!srv) srv = p; else if (p != srv && !sim) sim = p;
             }
         }
@@ -2134,6 +2131,9 @@ static void f_add_player_cb(u64 key, u64 val, void* ctx) {
         f_merge_raw_char(eid, srv, sim, 0, 1);
         return;
     }
+    char cls[48];
+    if (!f_cls(val, cls, sizeof(cls))) return;
+
     if (f_streq(cls, "BattleCharacterEntityModel")) {
         int id = f_r32(val + 0x10);
         int eid = (id > 0) ? id : (int)key;
@@ -2141,11 +2141,11 @@ static void f_add_player_cb(u64 key, u64 val, void* ctx) {
         int bot = 0;
         if (f_ok(srv)) {
             if (f_cls_is(srv, "BattleBotModel")) bot = 1;
-            else if (!f_cls_is(srv, "BattleCharacterModel")) srv = 0;
+            else if (!f_is_klass_or_name(srv, RR_K_BATTLE_CHAR_MODEL, "BattleCharacterModel")) srv = 0;
         }
         if (f_ok(sim)) {
             if (f_cls_is(sim, "BattleBotModel")) bot = 1;
-            else if (!f_cls_is(sim, "BattleCharacterModel")) sim = 0;
+            else if (!f_is_klass_or_name(sim, RR_K_BATTLE_CHAR_MODEL, "BattleCharacterModel")) sim = 0;
         }
         if (!f_ok(srv) && !f_ok(sim)) return;
         if (merge_only && s_raw_char_count > 0) {
@@ -2447,7 +2447,7 @@ static void f_collect_actors(void) {
             if (!a.has_hp) {
                 u64 pm = f_r8(mp + 0x10);
                 u64 hm = f_ok(pm) ? f_r8(pm + 0x1B0) : 0;
-                if (f_ok(hm) && f_cls_is(hm, "HealthModel")) {
+                if (f_ok(hm) && f_is_klass_or_name(hm, RR_K_HEALTH_MODEL, "HealthModel")) {
                     u64 hd = f_r8(hm + 0x10);
                     int v = f_ok(hd) ? f_r32(hd + 0x18) : -1;
                     if (v >= 0 && v <= 10000) {
@@ -2463,7 +2463,7 @@ static void f_collect_actors(void) {
             if (f_ok(cdata)) {
                 if (!a.has_hp) {
                     u64 hm = f_r8(cdata + 0x1B0);
-                    if (f_ok(hm) && f_cls_is(hm, "HealthModel")) {
+                    if (f_ok(hm) && f_is_klass_or_name(hm, RR_K_HEALTH_MODEL, "HealthModel")) {
                         u64 hd = f_r8(hm + 0x10);
                         int v = f_ok(hd) ? f_r32(hd + 0x18) : -1;
                         if (v >= 0 && v <= 10000) {
@@ -3841,7 +3841,7 @@ static void f_update_freecam(u64 rot_input, u64 battle_input, u32 now_ms) {
 
     /* Write Freecam state to BattleCameraModel (+0x358) */
     u64 bcm = f_r8(s_battle_model + 0x358);
-    if (f_ok(bcm) && f_cls_is(bcm, "BattleCameraModel")) {
+    if (f_ok(bcm) && f_is_klass_or_name(bcm, RR_K_BATTLE_CAMERA, "BattleCameraModel")) {
         float q[4];
         rr_euler_to_quat(s_freecam_yaw, s_freecam_pitch, 0.0f, q);
         f_wv3(bcm + 0x10, s_freecam_pos);
@@ -3899,11 +3899,11 @@ static void f_apply_combat_aim_and_trigger(float sw, float sh, int* out_best_idx
         u64 au = f_r8(s_battle_updater + 0x1B8);
         if (f_ok(au)) rot_input = f_r8(au + 0x38);
     }
-    if (f_ok(rot_input) && !f_cls_is(rot_input, "PlayerRotationInputModel"))
+    if (f_ok(rot_input) && !f_is_klass_or_name(rot_input, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel"))
         rot_input = 0;
 
     u64 battle_input = f_r8(s_battle_model + 0x50);
-    if (f_ok(battle_input) && !f_cls_is(battle_input, "BattleInputModel"))
+    if (f_ok(battle_input) && !f_is_klass_or_name(battle_input, RR_K_BATTLE_INPUT, "BattleInputModel"))
         battle_input = 0;
 
     /* Freecam check first */
@@ -3982,7 +3982,7 @@ static void f_apply_combat_aim_and_trigger(float sw, float sh, int* out_best_idx
 
         fvec3 eye = s_cam_pos;
         u64 bcm = f_r8(s_battle_model + 0x358);
-        if (f_ok(bcm) && f_cls_is(bcm, "BattleCameraModel")) {
+        if (f_ok(bcm) && f_is_klass_or_name(bcm, RR_K_BATTLE_CAMERA, "BattleCameraModel")) {
             fvec3 bcp;
             if (f_rv3(bcm + 0x10, &bcp) && f_vec_ok(bcp)) eye = bcp;
         }
@@ -4654,7 +4654,11 @@ static void f_run_live_rw_self_test(void) {
 
     /* Case B: Live ROB RUN match — verify PlayerRotationInputModel / BattleModel R/W round-trip */
     u64 rot_input = f_ok(s_battle_model) ? f_r8(s_battle_model + 0x40) : 0;
-    if (f_ok(rot_input) && f_cls_is(rot_input, "PlayerRotationInputModel")) {
+    if (!f_ok(rot_input) && f_ok(s_battle_updater)) {
+        u64 au = f_r8(s_battle_updater + 0x1B8);
+        if (f_ok(au)) rot_input = f_r8(au + 0x38);
+    }
+    if (f_ok(rot_input) && f_is_klass_or_name(rot_input, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel")) {
         float orig_dy = f_rf(rot_input + 0x2C);
         float test_dy = 0.0001337f;
         int ok = f_wf(rot_input + 0x2C, test_dy);
@@ -4915,9 +4919,9 @@ static void f_try_auto_heal_or_armor(u64 battle_input, u32 now_ms) {
         return;
 
     const f_actor* loc = &f_actors[f_local_actor_idx];
-    u64 ch = f_ok(loc->srv_addr) && f_cls_is(loc->srv_addr, "BattleCharacterModel")
+    u64 ch = f_ok(loc->srv_addr) && f_is_klass_or_name(loc->srv_addr, RR_K_BATTLE_CHAR_MODEL, "BattleCharacterModel")
         ? loc->srv_addr
-        : (f_ok(loc->sim_addr) && f_cls_is(loc->sim_addr, "BattleCharacterModel") ? loc->sim_addr : 0);
+        : (f_ok(loc->sim_addr) && f_is_klass_or_name(loc->sim_addr, RR_K_BATTLE_CHAR_MODEL, "BattleCharacterModel") ? loc->sim_addr : 0);
     u64 priv = f_ok(ch) ? f_r8(ch + 0x10) : 0;
     if (!f_ok(priv) || !f_cls_is(priv, "BattleCharacterPrivateModel")) return;
 
@@ -5090,7 +5094,7 @@ static void f_apply_utility_automation(void) {
     if (!f_ok(s_battle_model)) return;
     u32 now_ms = SDL_GetTicks();
     u64 battle_input = f_r8(s_battle_model + 0x50);
-    if (f_ok(battle_input) && !f_cls_is(battle_input, "BattleInputModel"))
+    if (f_ok(battle_input) && !f_is_klass_or_name(battle_input, RR_K_BATTLE_INPUT, "BattleInputModel"))
         battle_input = 0;
 
     /* A. Auto / Manual Pickup Nearby Loot */

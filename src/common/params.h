@@ -70,7 +70,7 @@ typedef struct robrun_params {
     /* IL2CPP v39 metadata (filled by loader from global-metadata.dat + GameAssembly.dll) */
     uint32_t il2cpp_meta_version;
     uint32_t il2cpp_type_info_table_rva;
-    int32_t  il2cpp_type_def_idx[8]; /* indexed by rr_klass_id; -1 if unresolved */
+    int32_t  il2cpp_type_def_idx[14]; /* indexed by rr_klass_id; -1 if unresolved */
 } robrun_params;
 #pragma pack(pop)
 
