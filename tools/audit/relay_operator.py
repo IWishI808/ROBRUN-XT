@@ -110,7 +110,8 @@ def download(s, remote, local):
     ok = recv_exact(s, 1)[0]
     if ok != 0:
         ln = struct.unpack("<I", recv_exact(s, 4))[0]
-        return recv_exact(s, ln).decode("utf-8", errors="replace")
+        err = recv_exact(s, ln).decode("utf-8", errors="replace")
+        raise RuntimeError(f"download failed for {remote}: {err}")
     size = struct.unpack("<Q", recv_exact(s, 8))[0]
     os.makedirs(os.path.dirname(os.path.abspath(local)) or ".", exist_ok=True)
     got = 0

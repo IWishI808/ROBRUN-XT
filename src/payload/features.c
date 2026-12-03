@@ -367,12 +367,24 @@ static int f_entry_name_is(u64 entry, const char* lower, u64 n) {
 }
 
 static u64 f_entry_dllbase(u64 node) {
+    /* Fast path: PE header is resident and starts with 'MZ'. */
     for (u64 off = 0; off <= 0xB0; off += 8) {
         u64 v = f_r8(node - 0x30 + off);
-        if (!f_ok(v)) continue;
+        if (!f_ok(v) || (v & 0xFFFFull) != 0) continue;
         u8 mz[2] = { 0, 0 };
-        if (!f_r(v, mz, 2)) continue;
-        if (mz[0] == 'M' && mz[1] == 'Z') return v;
+        if (f_r(v, mz, 2) && mz[0] == 'M' && mz[1] == 'Z') return v;
+    }
+    /* Fallback: Windows often trims untouched PE header (+0x0) pages when the
+       game loses focus (e.g. clicking another monitor). In LDR_DATA_TABLE_ENTRY,
+       DllBase (+0x30) is 64 KiB-aligned, EntryPoint (+0x38) is 0 or inside
+       [DllBase, DllBase + SizeOfImage), and SizeOfImage (+0x40) is 1 MiB..1 GiB. */
+    for (u64 off = 0; off <= 0xB0; off += 8) {
+        u64 v = f_r8(node - 0x30 + off);
+        if (!f_ok(v) || (v & 0xFFFFull) != 0 || v < 0x10000000ull) continue;
+        u64 ep = f_r8(node - 0x30 + off + 8);
+        u32 sz = f_r4(node - 0x30 + off + 0x10);
+        if (sz < 0x100000u || sz > 0x40000000u) continue;
+        if (ep == 0 || (ep >= v && ep < v + sz)) return v;
     }
     return 0;
 }
@@ -639,18 +651,21 @@ static u64 f_find_go_by_klass(u64 gom, u64 klass, u64* out_comp) {
     for (int li = 0; li < 3; li++) {
         u64 head = 0;
         if (!f_r8_ok(gom + list_off[li], &head) || !f_ok(head)) continue;
-        u64 node = 0;
-        if (!f_link(head, 0x08u, &node)) continue;
-        for (int step = 0; step < F_GOM_WALK_CAP && f_ok(node) && node != head; step++) {
-            u64 go = 0;
-            if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
-                u64 comp = f_comp_by_klass(go, klass, 96);
-                if (comp) { if (out_comp) *out_comp = comp; return go; }
+        for (int dir = 0; dir < 2; dir++) {
+            unsigned link_off = dir ? 0x00u : 0x08u;
+            u64 node = 0;
+            if (!f_link(head, link_off, &node)) continue;
+            for (int step = 0; step < F_GOM_WALK_CAP && f_ok(node) && node != head; step++) {
+                u64 go = 0;
+                if (f_r8_ok(node + 0x10, &go) && f_ok(go)) {
+                    u64 comp = f_comp_by_klass(go, klass, 96);
+                    if (comp) { if (out_comp) *out_comp = comp; return go; }
+                }
+                u64 next = 0;
+                if (!f_link(node, link_off, &next)) break;
+                if (next == node) break;
+                node = next;
             }
-            u64 next = 0;
-            if (!f_link(node, 0x08u, &next)) break;
-            if (next == node) break;
-            node = next;
         }
     }
     return 0;
@@ -773,11 +788,18 @@ static u32 s_resolve_fail;
 static u32 s_frame_counter;
 
 /* One-read liveness check for the cached chain. Returns 1 when the component we
-   resolved last time is still the same class — no list walk, no name read. */
+   resolved last time is still the same class — no list walk, no name read.
+   Tolerates transient read failures (e.g. working-set trim on focus loss) so
+   we don't wipe a valid cached chain and get stuck re-walking GOM. */
+static u32 s_chain_alive_miss;
 static int f_chain_alive(void) {
     if (!s_ue_klass || !f_ok(s_ue)) return 0;
     u64 k = 0;
-    if (!f_r8_ok(s_ue, &k)) return 0;
+    if (!f_r8_ok(s_ue, &k)) {
+        if (++s_chain_alive_miss < 120u) return 1;
+        return 0;
+    }
+    s_chain_alive_miss = 0;
     return (k & ~7ull) == s_ue_klass;
 }
 
@@ -787,7 +809,7 @@ static int f_is_valid_be_updater(u64 cand, u64 bm, u64 be) {
     u64 be_ptr = f_r8(cand + 0x18) & ~7ull;
     u64 bm_ptr = f_r8(cand + 0x70) & ~7ull;
     if (be_ptr != be || bm_ptr != bm) return 0;
-    return f_cls_is(cand, "BattleEntitiesUpdater");
+    return f_is_klass_or_name(cand, RR_K_BATTLE_ENTITIES_UPDATER, "BattleEntitiesUpdater");
 }
 
 static u64 f_search_updater_tree(u64 node, u64 bm, u64 be, int depth) {
@@ -959,6 +981,7 @@ static u64 f_resolve_chain(void) {
        chain is unchanged. One read instead of a 19k-node walk. */
     if (s_ue_klass && s_world_ent && f_chain_alive()) {
         s_ue_klass_misses = 0;
+        f_resolve_updaters();
         return s_world_ent;
     }
     if (s_resolve_fail > 0) { s_resolve_fail--; return 0; }
@@ -1057,6 +1080,7 @@ static u64 f_resolve_chain(void) {
             s_resolve_fail = 8;
             return 0;
         }
+        if (!s_ue && s_ue_klass) s_ue = f_comp_by_klass(s_ue_go, s_ue_klass, 96);
         if (!s_ue) s_ue = f_find_component(s_ue_go, "UnityEntry");
         /* The name search is a SUBSTRING match, so it can land on an unrelated
            object whose name merely contains "UnityEntry". If that object has no
@@ -1134,7 +1158,7 @@ static u64 f_resolve_chain(void) {
     }
 
     u64 game = f_r8(s_ue + 0x28);
-    if (!f_ok(game) || !f_cls_is(game, "Game")) {
+    if (!f_ok(game) || !f_is_klass_or_name(game, RR_K_GAME, "Game")) {
         s_ue = 0;
         g_ui.diag_chain_stage = 3;
         f_strcpy(g_ui.diag_chain_status, "UnityEntry OK | Waiting for Game instance");
@@ -1168,7 +1192,7 @@ static u64 f_resolve_chain(void) {
             }
             fdiag_probe_detail(gm_offs[k], kp, np);
         }
-        if (have && f_streq(cb, "GameModel")) { gm = cand; break; }
+        if (f_is_klass_or_name(cand, RR_K_GAME_MODEL, "GameModel")) { gm = cand; break; }
         if (!have && gm_offs[k] == 0xE0u && !gm_unverified) gm_unverified = cand;
     }
     /* Structural confirmation for the unverified case: GameModel.BattleModel is
@@ -1177,7 +1201,7 @@ static u64 f_resolve_chain(void) {
     if (!gm && gm_unverified) {
         u64 bm_c = 0;
         if (f_r8_ok(gm_unverified + 0x10, &bm_c) && f_ok(bm_c) &&
-            f_cls_is(bm_c, "BattleModel")) {
+            f_is_klass_or_name(bm_c, RR_K_BATTLE_MODEL, "BattleModel")) {
             gm = gm_unverified;
             fdiag_set_flag(FDIAG_FLAG_GM_BY_STRUCTURE);
         }
@@ -1193,7 +1217,7 @@ static u64 f_resolve_chain(void) {
             int have = f_cls(cand, cb, sizeof(cb));
             if (!have) continue;
             fdiag_probe_add(off, cand, cb);
-            if (f_streq(cb, "GameModel")) { gm = cand; break; }
+            if (f_is_klass_or_name(cand, RR_K_GAME_MODEL, "GameModel")) { gm = cand; break; }
         }
     }
     if (!gm) {
@@ -1211,16 +1235,16 @@ static u64 f_resolve_chain(void) {
         f_strcpy(g_ui.diag_chain_status, "In Main Menu / Lobby (BattleModel not loaded)");
         return 0;
     }
-    if (!f_cls_is(bm, "BattleModel")) {
+    if (!f_is_klass_or_name(bm, RR_K_BATTLE_MODEL, "BattleModel")) {
         /* BattleModel is genuinely null in the menu; a non-null pointer whose
            class page is unreadable is still a live BattleModel. Confirm through
            its own BattleEntitiesModel / WorldEntitiesModel children. */
         u64 be_c = 0, we_c = 0;
         int structural = 0;
-        if (f_r8_ok(bm + 0x90, &be_c) && f_ok(be_c) && f_cls_is(be_c, "BattleEntitiesModel"))
+        if (f_r8_ok(bm + 0x90, &be_c) && f_ok(be_c) && f_is_klass_or_name(be_c, RR_K_BATTLE_ENTITIES_MODEL, "BattleEntitiesModel"))
             structural = 1;
         if (!structural && f_r8_ok(bm + 0x518, &we_c) && f_ok(we_c) &&
-            f_cls_is(we_c, "WorldEntitiesModel"))
+            f_is_klass_or_name(we_c, RR_K_WORLD_ENTITIES_MODEL, "WorldEntitiesModel"))
             structural = 1;
         if (!structural) {
             s_battle_model = 0;
@@ -1234,11 +1258,11 @@ static u64 f_resolve_chain(void) {
     s_battle_model = bm;
 
     u64 be = f_r8(bm + 0x90);
-    if (!f_ok(be) || !f_cls_is(be, "BattleEntitiesModel")) be = 0;
+    if (!f_ok(be) || !f_is_klass_or_name(be, RR_K_BATTLE_ENTITIES_MODEL, "BattleEntitiesModel")) be = 0;
     u64 we = be ? f_r8(be + 0x60) : 0;
-    if (!f_ok(we) || !f_cls_is(we, "WorldEntitiesModel")) {
+    if (!f_ok(we) || !f_is_klass_or_name(we, RR_K_WORLD_ENTITIES_MODEL, "WorldEntitiesModel")) {
         we = f_r8(bm + 0x518);
-        if (!f_ok(we) || !f_cls_is(we, "WorldEntitiesModel")) {
+        if (!f_ok(we) || !f_is_klass_or_name(we, RR_K_WORLD_ENTITIES_MODEL, "WorldEntitiesModel")) {
             g_ui.diag_chain_stage = 6;
             f_strcpy(g_ui.diag_chain_status, "BattleModel OK | Waiting for WorldEntitiesModel");
             return 0;

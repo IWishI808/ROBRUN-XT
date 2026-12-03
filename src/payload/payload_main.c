@@ -1383,19 +1383,79 @@ static int target_current_alive(void) {
     return 0;
 }
 
+/* Pick the most recently launched matching process (largest CreateTime) via
+   SystemProcessInformation (class 5). Handles launchers/stubs (e.g. an older
+   parent ROB RUN.exe) that stay alive alongside the newly spawned game. */
+static u32 find_newest_target_pid(const wchar_t* wname) {
+    if (!p_NtQuerySystemInformation || !wname || !wname[0]) return 0;
+
+    __declspec(align(64)) static u8 proc_buf[0x180000];
+    u32 needed = 0;
+    NTSTATUS st = p_NtQuerySystemInformation(5, proc_buf, sizeof(proc_buf), &needed);
+    if (st < 0) return 0;
+
+    u32 best_pid = 0;
+    u64 best_ct = 0;
+    u32 off = 0;
+    for (;;) {
+        const u8* ent = proc_buf + off;
+        if (off + 0x60 > sizeof(proc_buf)) break;
+        u32 next_off = *(const u32*)(ent + 0x00);
+        u64 create_time   = *(const u64*)(ent + 0x20);
+        u16 img_len_bytes = *(const u16*)(ent + 0x38);
+        u64 img_buf_ptr   = *(const u64*)(ent + 0x40);
+        u32 pid           = (u32)*(const u64*)(ent + 0x50);
+
+        if (pid && img_buf_ptr && img_len_bytes > 0) {
+            const wchar_t* img = (const wchar_t*)(u64)img_buf_ptr;
+            u32 wchars = img_len_bytes / 2;
+            u32 i = 0;
+            int eq = 1;
+            for (; i < wchars && wname[i]; i++) {
+                wchar_t a = img[i], b = wname[i];
+                if (a >= L'A' && a <= L'Z') a = (wchar_t)(a + 32);
+                if (b >= L'A' && b <= L'Z') b = (wchar_t)(b + 32);
+                if (a != b) { eq = 0; break; }
+            }
+            if (eq && i == wchars && wname[i] == 0) {
+                if (!best_pid || create_time > best_ct) {
+                    best_pid = pid;
+                    best_ct = create_time;
+                }
+            }
+        }
+        if (next_off == 0) break;
+        off += next_off;
+    }
+    return best_pid;
+}
+
 void payload_target_watch(u32 now_ms) {
     if (!g_prm || !g_params) return;
     if ((u32)(now_ms - g_target_watch_ms) < 1000u) return;
     g_target_watch_ms = now_ms;
 
-    if (g_target_bound && target_current_alive()) return;
-    if (g_target_bound) target_detach();
+    u32 newest_pid = find_newest_target_pid((const wchar_t*)g_prm->target_name);
+    if (g_target_bound && target_current_alive()) {
+        if (newest_pid && newest_pid != g_prm->target_pid) {
+            target_detach();
+        } else {
+            return;
+        }
+    } else if (g_target_bound) {
+        target_detach();
+    }
 
     u64 eproc = 0, dtb = 0, base = 0, peb = 0;
     u32 pid = 0;
-    int found = walk_processes(&g_ctx, &g_ops, 0, 0,
+    int found = walk_processes(&g_ctx, &g_ops, 0, newest_pid,
                                (const wchar_t*)g_prm->target_name, 0, 0,
                                &eproc, &dtb, &base, &peb, &pid);
+    if (!found && newest_pid) {
+        found = walk_processes(&g_ctx, &g_ops, 0, 0,
+                               (const wchar_t*)g_prm->target_name, 0, 0,
+                               &eproc, &dtb, &base, &peb, &pid);
+    }
     if (found & 2) target_bind(pid, eproc, dtb, base, peb);
 }
 
@@ -1670,6 +1730,11 @@ static void payload_body(robrun_params* prm) {
     g_device = 0;
     g_ctx.device = (u64)-1;
     g_params = prm;
+
+    if (!prm->target_pid) {
+        u32 newest_pid = find_newest_target_pid(prm->target_name);
+        if (newest_pid) prm->target_pid = newest_pid;
+    }
 
     u64 tgt_dtb = 0, tgt_eproc = 0, tgt_base = 0, tgt_peb = 0;
     u32 found_tgt_pid = 0;

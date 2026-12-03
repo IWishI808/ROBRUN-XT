@@ -188,23 +188,105 @@ static void cleanup_test_hosts(void) {
     CloseHandle(snap);
 }
 
+static SIZE_T query_working_set(DWORD pid) {
+    typedef struct {
+        DWORD cb;
+        DWORD PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    } PMC_MIN;
+    typedef BOOL (WINAPI *K32GetPMC_t)(HANDLE, PMC_MIN*, DWORD);
+    static K32GetPMC_t pGetPMC = NULL;
+    static int init = 0;
+    if (!init) {
+        init = 1;
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) pGetPMC = (K32GetPMC_t)GetProcAddress(k32, "K32GetProcessMemoryInfo");
+    }
+    if (!pGetPMC) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    PMC_MIN pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    SIZE_T ws = 0;
+    if (pGetPMC(h, &pmc, sizeof(pmc))) ws = pmc.WorkingSetSize;
+    CloseHandle(h);
+    return ws;
+}
+
+
+/* A process that refuses PROCESS_QUERY_LIMITED_INFORMATION is almost always the
+   anti-cheat-protected game, not a leftover stub. Returning 0 for "denied" made
+   the old largest-working-set ranking prefer an unprotected 44 MB zombie over the
+   real 1.5 GB game, so the payload bound to the wrong process and never found
+   UnityPlayer/GameAssembly. Report denial separately. */
+static int query_working_set2(DWORD pid, SIZE_T* out_ws) {
+    if (out_ws) *out_ws = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;                      /* denied: likely protected */
+    SIZE_T ws = query_working_set(pid);
+    CloseHandle(h);
+    if (out_ws) *out_ws = ws;
+    return ws ? 1 : 0;
+}
+
+typedef struct { DWORD pid; int hit; } win_scan_t;
+static BOOL CALLBACK win_scan_cb(HWND h, LPARAM lp) {
+    win_scan_t* s = (win_scan_t*)lp;
+    DWORD wp = 0;
+    GetWindowThreadProcessId(h, &wp);
+    if (wp == s->pid && IsWindowVisible(h)) {
+        RECT r;
+        if (GetWindowRect(h, &r) && (r.right - r.left) > 200 && (r.bottom - r.top) > 200)
+            s->hit = 1;
+    }
+    return s->hit ? FALSE : TRUE;
+}
+
+/* The real game owns a large visible top-level window; a stale stub does not.
+   This is the only discriminator that still works when the process is protected
+   and every query about it is denied. */
+static int process_has_visible_window(DWORD pid) {
+    win_scan_t s;
+    s.pid = pid;
+    s.hit = 0;
+    EnumWindows(win_scan_cb, (LPARAM)&s);
+    return s.hit;
+}
+
 static DWORD find_pid_by_name(const wchar_t* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE)
         return 0;
     PROCESSENTRY32W pe;
     pe.dwSize = sizeof(pe);
-    DWORD pid = 0;
+    DWORD best_pid = 0;
+    int   best_score = -1;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, name) == 0) {
-                pid = pe.th32ProcessID;
-                break;
+            if (_wcsicmp(pe.szExeFile, name) != 0) continue;
+            SIZE_T ws = 0;
+            int known = query_working_set2(pe.th32ProcessID, &ws);
+            int score = 0;
+            if (process_has_visible_window(pe.th32ProcessID)) score += 8;
+            if (ws >= (200ull << 20))      score += 4;
+            else if (known && ws > 0)      score += 1;
+            if (!known)                    score += 2;  /* denied => protected game */
+            if (score > best_score) {
+                best_score = score;
+                best_pid = pe.th32ProcessID;
             }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return pid;
+    return best_pid;
 }
 
 /* duplicate a process token from the console session.  The elevated host
