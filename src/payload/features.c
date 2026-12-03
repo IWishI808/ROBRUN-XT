@@ -634,11 +634,16 @@ static u64 f_comp_by_klass(u64 go, u64 klass, u32 max_comp) {
     if (!f_ok(arr)) return 0;
     u32 lim = (cnt < max_comp) ? cnt : max_comp;
     for (u32 i = 0; i < lim; i++) {
-        u64 ent = arr + (u64)i * 16ull;
-        u64 type = 0, comp = 0;
-        if (!f_r8_ok(ent, &type) || (type & ~7ull) != klass) continue;
-        if (!f_r8_ok(ent + 0x08, &comp) || !f_ok(comp)) continue;
-        return comp;
+        u64 nc = 0;
+        if (!f_r8_ok(arr + (u64)i * 16ull + 0x08, &nc) || !f_ok(nc)) continue;
+        u64 mono = f_r8(nc + 0x28) & ~7ull;
+        if (!f_ok(mono)) {
+            u64 p18 = f_r8(nc + 0x18) & ~7ull;
+            if (f_ok(p18)) mono = f_r8(p18);
+        }
+        if (!f_ok(mono)) continue;
+        u64 k = 0;
+        if (f_r8_ok(mono, &k) && (k & ~7ull) == klass) return mono;
     }
     return 0;
 }
@@ -5252,6 +5257,14 @@ void feat_target_reset(void) {
     s_gom = 0;
     s_ue_go = 0;
     s_ue = 0;
+    s_ue_klass = 0;
+    s_ue_klass_misses = 0;
+    s_chain_alive_miss = 0;
+    s_meta_table_va = 0;
+    mem_set(s_meta_klasses, 0, sizeof(s_meta_klasses));
+    s_il2cpp_ga_cached = 0;
+    s_models_image = 0;
+    s_type_def_table = 0;
     s_game_obj = 0;
     s_game_model = 0;
     s_battle_model = 0;
