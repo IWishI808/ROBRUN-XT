@@ -743,6 +743,9 @@ static int f_camera_matrices(u64 cam) {
     if (!f_r(cam + 0x70, view, sizeof(view)) || !f_r(cam + 0xB0, proj, sizeof(proj)))
         return 0;
     if (!(proj[5] > 0.1f && proj[5] < 20.0f)) return 0;
+    /* Reject orthographic UI cameras (UiCamera has proj[15]=1, proj[11]=0). */
+    if (proj[15] > 0.05f || proj[15] < -0.05f) return 0;
+    if (proj[11] > -0.1f && proj[11] < 0.1f) return 0;
     for (int c = 0; c < 4; c++)
         for (int r = 0; r < 4; r++)
             s_vp[c * 4 + r] = proj[r] * view[c * 4 + 0] + proj[4 + r] * view[c * 4 + 1] +
@@ -792,10 +795,44 @@ static u64 s_local_srv_model, s_local_sim_model;
 static u32 s_resolve_fail;
 static u32 s_frame_counter;
 
-/* One-read liveness check for the cached chain. Returns 1 when the component we
-   resolved last time is still the same class — no list walk, no name read.
-   Tolerates transient read failures (e.g. working-set trim on focus loss) so
-   we don't wipe a valid cached chain and get stuck re-walking GOM. */
+static void f_reset_match_state(void);
+
+static u64 s_bm_scan_bm;
+static u32 s_bm_rot_off;
+static u32 s_bm_binp_off;
+static u32 s_bm_bcm_off;
+
+static u64 f_bm_find_field(u32 default_off, u32 max_off, int kid, const char* cls, u32* cached_off) {
+    if (!f_ok(s_battle_model)) return 0;
+    if (s_bm_scan_bm != s_battle_model) {
+        s_bm_scan_bm = s_battle_model;
+        s_bm_rot_off = 0;
+        s_bm_binp_off = 0;
+        s_bm_bcm_off = 0;
+    }
+    u32 try_off = (*cached_off && *cached_off != 0xFFFFFFFFu) ? *cached_off : default_off;
+    u64 cand = f_r8(s_battle_model + try_off);
+    if (f_ok(cand) && f_is_klass_or_name(cand, kid, cls)) {
+        *cached_off = try_off;
+        return cand;
+    }
+    if (*cached_off == 0xFFFFFFFFu) return 0;
+    for (u32 off = 0x10u; off <= max_off; off += 8u) {
+        if (off == try_off) continue;
+        u64 p = f_r8(s_battle_model + off);
+        if (f_ok(p) && f_is_klass_or_name(p, kid, cls)) {
+            *cached_off = off;
+            return p;
+        }
+    }
+    *cached_off = 0xFFFFFFFFu;
+    return 0;
+}
+
+/* One-read liveness check for the cached chain + match continuity.
+   Returns 1 only while UnityEntry AND the current match's BattleModel /
+   WorldEntitiesModel remain valid (so switching lobbies/matches re-resolves
+   the new BattleModel instead of staying stuck on the old match). */
 static u32 s_chain_alive_miss;
 static int f_chain_alive(void) {
     if (!s_ue_klass || !f_ok(s_ue)) return 0;
@@ -805,7 +842,23 @@ static int f_chain_alive(void) {
         return 0;
     }
     s_chain_alive_miss = 0;
-    return (k & ~7ull) == s_ue_klass;
+    if ((k & ~7ull) != s_ue_klass) return 0;
+
+    if (f_ok(s_game_model)) {
+        u64 cur_bm = 0;
+        if (f_r8_ok(s_game_model + 0x10, &cur_bm) && cur_bm != s_battle_model) {
+            f_reset_match_state();
+            return 0;
+        }
+    }
+    if (f_ok(s_world_ent) && s_meta_klasses[RR_K_WORLD_ENTITIES_MODEL]) {
+        u64 wk = 0;
+        if (f_r8_ok(s_world_ent, &wk) && (wk & ~7ull) != s_meta_klasses[RR_K_WORLD_ENTITIES_MODEL]) {
+            f_reset_match_state();
+            return 0;
+        }
+    }
+    return 1;
 }
 
 
@@ -3839,9 +3892,9 @@ static void f_update_freecam(u64 rot_input, u64 battle_input, u32 now_ms) {
         f_w(mim + 0x10, z2, 8);
     }
 
-    /* Write Freecam state to BattleCameraModel (+0x358) */
-    u64 bcm = f_r8(s_battle_model + 0x358);
-    if (f_ok(bcm) && f_is_klass_or_name(bcm, RR_K_BATTLE_CAMERA, "BattleCameraModel")) {
+    /* Write Freecam state to BattleCameraModel (+0x358 or discovered offset) */
+    u64 bcm = f_bm_find_field(0x358u, 0x580u, RR_K_BATTLE_CAMERA, "BattleCameraModel", &s_bm_bcm_off);
+    if (f_ok(bcm)) {
         float q[4];
         rr_euler_to_quat(s_freecam_yaw, s_freecam_pitch, 0.0f, q);
         f_wv3(bcm + 0x10, s_freecam_pos);
@@ -3894,17 +3947,17 @@ static void f_apply_combat_aim_and_trigger(float sw, float sh, int* out_best_idx
     if (!s_vp_ok || !f_ok(s_battle_model)) return;
 
     u32 now_ms = SDL_GetTicks();
-    u64 rot_input = f_r8(s_battle_model + 0x40);
+    u64 rot_input = f_bm_find_field(0x40u, 0x180u, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel", &s_bm_rot_off);
     if (!f_ok(rot_input) && f_ok(s_battle_updater)) {
         u64 au = f_r8(s_battle_updater + 0x1B8);
-        if (f_ok(au)) rot_input = f_r8(au + 0x38);
+        if (f_ok(au)) {
+            u64 cand = f_r8(au + 0x38);
+            if (f_ok(cand) && f_is_klass_or_name(cand, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel"))
+                rot_input = cand;
+        }
     }
-    if (f_ok(rot_input) && !f_is_klass_or_name(rot_input, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel"))
-        rot_input = 0;
 
-    u64 battle_input = f_r8(s_battle_model + 0x50);
-    if (f_ok(battle_input) && !f_is_klass_or_name(battle_input, RR_K_BATTLE_INPUT, "BattleInputModel"))
-        battle_input = 0;
+    u64 battle_input = f_bm_find_field(0x50u, 0x180u, RR_K_BATTLE_INPUT, "BattleInputModel", &s_bm_binp_off);
 
     /* Freecam check first */
     f_update_freecam(rot_input, battle_input, now_ms);
@@ -3981,8 +4034,8 @@ static void f_apply_combat_aim_and_trigger(float sw, float sh, int* out_best_idx
         fvec3 aim_world = f_get_actor_aim_bone(tgt);
 
         fvec3 eye = s_cam_pos;
-        u64 bcm = f_r8(s_battle_model + 0x358);
-        if (f_ok(bcm) && f_is_klass_or_name(bcm, RR_K_BATTLE_CAMERA, "BattleCameraModel")) {
+        u64 bcm = f_bm_find_field(0x358u, 0x580u, RR_K_BATTLE_CAMERA, "BattleCameraModel", &s_bm_bcm_off);
+        if (f_ok(bcm)) {
             fvec3 bcp;
             if (f_rv3(bcm + 0x10, &bcp) && f_vec_ok(bcp)) eye = bcp;
         }
@@ -4653,12 +4706,18 @@ static void f_run_live_rw_self_test(void) {
     }
 
     /* Case B: Live ROB RUN match — verify PlayerRotationInputModel / BattleModel R/W round-trip */
-    u64 rot_input = f_ok(s_battle_model) ? f_r8(s_battle_model + 0x40) : 0;
+    u64 rot_input = f_ok(s_battle_model)
+        ? f_bm_find_field(0x40u, 0x180u, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel", &s_bm_rot_off)
+        : 0;
     if (!f_ok(rot_input) && f_ok(s_battle_updater)) {
         u64 au = f_r8(s_battle_updater + 0x1B8);
-        if (f_ok(au)) rot_input = f_r8(au + 0x38);
+        if (f_ok(au)) {
+            u64 cand = f_r8(au + 0x38);
+            if (f_ok(cand) && f_is_klass_or_name(cand, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel"))
+                rot_input = cand;
+        }
     }
-    if (f_ok(rot_input) && f_is_klass_or_name(rot_input, RR_K_PLAYER_ROT_INPUT, "PlayerRotationInputModel")) {
+    if (f_ok(rot_input)) {
         float orig_dy = f_rf(rot_input + 0x2C);
         float test_dy = 0.0001337f;
         int ok = f_wf(rot_input + 0x2C, test_dy);
@@ -5093,9 +5152,7 @@ static void f_try_auto_heal_or_armor(u64 battle_input, u32 now_ms) {
 static void f_apply_utility_automation(void) {
     if (!f_ok(s_battle_model)) return;
     u32 now_ms = SDL_GetTicks();
-    u64 battle_input = f_r8(s_battle_model + 0x50);
-    if (f_ok(battle_input) && !f_is_klass_or_name(battle_input, RR_K_BATTLE_INPUT, "BattleInputModel"))
-        battle_input = 0;
+    u64 battle_input = f_bm_find_field(0x50u, 0x180u, RR_K_BATTLE_INPUT, "BattleInputModel", &s_bm_binp_off);
 
     /* A. Auto / Manual Pickup Nearby Loot */
     if ((g_ui.loot_vacuum_auto || g_ui.pickup_nearest_now) && f_local_actor_idx >= 0) {
@@ -5239,6 +5296,36 @@ static void f_apply_cosmetics(void) {
             }
         }
     }
+}
+
+static void f_reset_match_state(void) {
+    s_cam = 0;
+    mem_set(s_vp, 0, sizeof(s_vp));
+    s_vp_ok = 0;
+    s_battle_model = 0;
+    s_battle_ent = 0;
+    s_world_ent = 0;
+    s_global_model = 0;
+    s_battle_updater = 0;
+    s_battle_ent_updater = 0;
+    s_local_id = 0;
+    s_local_srv_model = 0;
+    s_local_sim_model = 0;
+    s_last_updater_scan_tick = 0;
+    s_raw_char_count = 0;
+    s_char_view_count = 0;
+    s_locked_aim_id = 0;
+    s_bm_scan_bm = 0;
+    s_bm_rot_off = 0;
+    s_bm_binp_off = 0;
+    s_bm_bcm_off = 0;
+    f_actor_count = 0;
+    f_loot_count = 0;
+    f_vehicle_count = 0;
+    f_station_count = 0;
+    f_base_count = 0;
+    f_roulette_present = 0;
+    s_resolve_fail = 0;
 }
 
 void feat_target_reset(void) {
@@ -5441,7 +5528,6 @@ void feat_tick(void) {
             s_cam = nc;
         } else {
             u64 cgo = f_find_go(s_gom, "Main Camera");
-            if (!cgo) cgo = f_find_go(s_gom, "Camera");
             if (cgo) {
                 u64 arr = f_r8(cgo + 0x20);
                 nc = f_ok(arr) ? f_r8(arr + 0x18) : 0;
